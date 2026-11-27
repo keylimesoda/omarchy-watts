@@ -5,11 +5,9 @@
 
 An always-visible battery discharge wattage meter and two-minute sparkline for the [Omarchy](https://omarchy.org/) status bar, paired with an opt-in AI agent skill (`battery-efficiency`) and read-only diagnostic scripts for replicating systematic Linux laptop battery tuning.
 
-![Watts bar widget showing 5.8 W live discharge and a two-minute sparkline beside the battery icon](docs/preview.png)
+![Watts bar widget showing 5.8 W live discharge and a two-minute sparkline](docs/preview.png)
 
-*Shown in the Omarchy status bar (Turbo Pascal theme): live discharge wattage, two-minute rolling sparkline, and a dotted 5 W reference line.*
-
-![Full Omarchy status bar with the Watts widget on the right](docs/bar-full.png)
+*Live discharge wattage, two-minute rolling sparkline, and a dotted 5 W reference line (shown in the Turbo Pascal theme).*
 
 ---
 
