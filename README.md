@@ -1,80 +1,98 @@
-# omarchy-watts
+# Watts for Omarchy
 
-An always-visible battery wattage meter + sparkline bar widget for [Omarchy](https://omarchy.org/), paired with a repeatable AI agent skill (`battery-efficiency`) and read-only diagnostic scripts for tuning Linux laptop battery life.
+[![Built for Omarchy: Plugin](https://raw.githubusercontent.com/tcballard/omarchy-badges/4efe66ad2c5ebc9ed46b32858be1ff89ad5ae525/badges/v1/omarchy-plugin.svg)](https://github.com/tcballard/omarchy-badges)
+[![Compatible with Omarchy 4.x](https://raw.githubusercontent.com/tcballard/omarchy-badges/4efe66ad2c5ebc9ed46b32858be1ff89ad5ae525/badges/v1/compatibility/omarchy-4.x.svg)](https://github.com/tcballard/omarchy-badges)
 
-## What's included
+An always-visible battery discharge wattage meter and two-minute sparkline for the [Omarchy](https://omarchy.org/) status bar, paired with an opt-in AI agent skill (`battery-efficiency`) and read-only diagnostic scripts for replicating systematic Linux laptop battery tuning.
 
-1. **Watts bar widget (`ric.watts`)** — lightweight Quickshell `BarWidget` showing live battery discharge watts and a two-minute rolling sparkline right in your Omarchy status bar.
-2. **Battery Efficiency agent skill (`skills/battery-efficiency/`)** — a structured, evidence-first workflow that walks an AI agent (Codex, Claude Code, Antigravity, Gemini CLI, etc.) through measuring baselines, isolating rendering vs. hardware drain, testing reversible changes one at a time, and persisting only verified wins.
-3. **Read-only diagnostic scripts (`skills/battery-efficiency/scripts/`)** — vendor-aware Python helpers for zero-root triage, controlled Hyprland workspace A/B testing, and deep `turbostat` / `powertop` / GPU / C-state collection.
+![Watts bar widget showing 5.8 W live discharge and a two-minute sparkline beside the battery icon](docs/preview.png)
+
+*Shown in the Omarchy status bar (Turbo Pascal theme): live discharge wattage, two-minute rolling sparkline, and a dotted 5 W reference line.*
+
+![Full Omarchy status bar with the Watts widget on the right](docs/bar-full.png)
 
 ---
 
-## 1. Install the Watts bar widget
+## Quick Start
 
-Because `manifest.json` sits at the repository root, Omarchy installs and validates the plugin directly:
+### 1. Install the Watts bar widget
+
+`manifest.json` lives at the repository root, so Omarchy validates and installs the plugin directly:
 
 ```bash
 omarchy plugin add https://github.com/keylimesoda/omarchy-watts.git --enable
 ```
 
-Disable or remove later with:
+Manage it later with the standard Omarchy CLI:
 
 ```bash
-omarchy plugin disable ric.watts
-omarchy plugin remove ric.watts
+omarchy plugin update ric.watts     # pull updates
+omarchy plugin disable ric.watts    # hide without removing
+omarchy plugin remove ric.watts     # uninstall
 ```
 
-### How the widget works
+### 2. Install the Battery Efficiency skill (opt-in)
 
-- **Auto-detects system batteries** once at startup (`/sys/class/power_supply/*/uevent` where `type=Battery` and `scope != Device`, so peripheral mice/headphones are ignored and multi-battery laptops sum cleanly).
-- **Zero recurring subprocesses:** after startup discovery, it reads sysfs every 250 ms via native Quickshell `FileView` — no polling commands, no network, no continuous animation, no disk writes.
-- **Responsive without wasted redraws:** new measurements paint immediately; unchanged readings advance the sparkline once per second.
-- **Readable at a glance:** 0–20 W base scale (auto-expanding in 10 W steps under heavy load) with a dotted **5 W reference line**, theme-matched colors, horizontal and vertical bar layouts, and visible gaps across suspend or AC transitions.
-- **Honest AC behavior:** displays `AC` while plugged in because battery discharge cannot measure total laptop wall draw. History lives in memory for the shell session.
-
-> **Note on sensor lag:** Many laptop embedded controllers refresh their battery power register every few seconds (commonly 5–10 s) even when Linux reads it faster. Give each tuning experiment 20–30 seconds to settle before drawing conclusions.
-
----
-
-## 2. Install the Battery Efficiency skill (opt-in)
-
-Omarchy plugins intentionally do not run install hooks or silently modify agent configs. Install the skill explicitly after adding the plugin:
+Omarchy plugins intentionally do not run install hooks or silently modify agent configs. Install the bundled `battery-efficiency` skill explicitly whenever you want an AI coding agent (Codex, Claude Code, Antigravity, Gemini CLI, etc.) to walk you through tuning a laptop:
 
 ```bash
 ~/.config/omarchy/plugins/ric.watts/install-skill.sh
 ```
 
-Or from a local clone of this repo:
+- Symlinks `skills/battery-efficiency` into `~/.agents/skills/` and any installed agent skill directories (`~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`).
+- Prefer a standalone copy? Run `install-skill.sh --copy`.
+- Want to remove it? Run `install-skill.sh --uninstall`.
 
-```bash
-./install-skill.sh
-```
+### 3. Audit a laptop on battery
 
-This symlinks `skills/battery-efficiency` into `~/.agents/skills/` and any installed agent skill directories (`~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`). Pass `--copy` to copy instead of symlinking, or `--uninstall` to remove it cleanly.
+Unplug AC power, open a new session in your coding agent, and ask:
 
-Once installed, open your coding agent on battery power and say something like:
+> *"Audit my laptop's battery efficiency and see how low we can get idle and light-browsing draw."*
 
-> "Audit my laptop's battery efficiency and see how low we can get idle and light-browsing draw."
+The skill will guide you step-by-step—starting with zero-root checks, isolating visible rendering from background wakeups, optionally profiling with `turbostat` / `powertop` / GPU residency, testing changes reversibly one at a time, and persisting only verified wins.
+
+---
+
+## The Watts Bar Widget
+
+Designed to stay out of the way and never become part of the battery drain itself:
+
+- **Works across laptops:** auto-discovers all system batteries once at startup (`/sys/class/power_supply/*/uevent` where `type=Battery` and `scope != Device`), ignoring wireless mice/headsets, summing dual-battery ThinkPads, and handling signed `CURRENT_NOW` drivers.
+- **Zero recurring subprocesses:** after startup discovery, polls sysfs every 250 ms via Quickshell's native `FileView`—no background shell loops, no network, no continuous animation, no disk writes.
+- **Smart redraws:** new sensor values paint immediately; unchanged readings advance the sparkline once per second.
+- **Readable scale:** fixed 0–20 W range under normal loads (auto-expanding in 10 W steps on heavier draw) with a subtle dotted **5 W reference line**, theme-matched foreground ink, horizontal and vertical bar support, and visible gaps across suspend or AC transitions.
+- **Honest AC state:** displays `AC` while plugged in because battery discharge cannot measure total wall consumption.
+
+> **Sensor lag tip:** Many laptop embedded controllers refresh their battery power register every 5–10 seconds even when polled faster. Wait 20–30 seconds for each experiment to settle before judging the result.
 
 ---
 
-## What the skill covers
+## The Battery Efficiency Skill
 
-Distilled from a real ThinkPad X1 Nano tuning session that cut idle/light draw from ~12 W (~4 h) down to ~3.6 W (~8+ h) without giving up the desktop aesthetic:
+Distilled from a real ThinkPad X1 Nano (i5-1130G7, Omarchy / Hyprland) tuning session that cut idle and light-use draw from **~12 W (~4 h)** down to **~3.6 W (~8+ h)** without giving up the desktop theme:
 
-- **Hardware reality check first:** panel type (IPS vs. OLED), battery health, ACPI `platform_profile`, CPU governor & EPP, and realistic watt targets for your specific hardware class.
-- **Observer-effect awareness:** accounts for the CPU/GPU cost of the coding agent terminal itself (and Hyprland redrawing it) so you don't chase phantom drain.
-- **Controlled A/B phases:** temporarily switches to an empty Hyprland workspace and back to separate visible compositor/app rendering from background wakeups and platform sleep blockers.
-- **Honest hardware profiling:** combines `turbostat`, `powertop --csv`, GPU residency (`intel_gpu_top` or AMD sysfs), and Intel `pmc_core` C-state/LTR counters—explicitly rejecting blind `powertop --auto-tune`.
-- **Reversible, durable recipes (`references/recipes.md`):**
-  - Wi-Fi power saving via NetworkManager (`wifi.powersave=3`)
-  - NVMe PCI runtime PM via device-specific udev rules (distinct from NVMe APST)
-  - Idle display strategy: disabling animated screensavers, tighter lock timers, plus a generalized Omarchy `idle-dim` service recipe (auto-detecting `intel_backlight`, `amdgpu_bl*`, etc., and respecting Wayland idle inhibitors + Omarchy Stay Awake)
-  - Auditing animated bar widgets, cursor overlays, browser wakeup tabs, and unused user services
-  - Optional NMI watchdog tuning with explicit tradeoffs
+| Phase | What it does | Requires root? |
+|---|---|---|
+| **1. Hardware & Policy Snapshot** | Runs `scripts/snapshot.py` to check laptop/panel model (IPS vs. OLED), battery health, power profile, governor/EPP, Wi-Fi `power_save`, NVMe/audio PM, measured delta CPU, and Omarchy plugins/services. | No |
+| **2. Workspace A/B Isolation** | Runs `scripts/audit-phases.py` (visible windows → temporary empty Hyprland workspace → restored) to separate compositor/TUI/overlay rendering from background drain. | No |
+| **3. Deep Hardware Audit** | Optional `scripts/audit-collect.py` running read-only `turbostat`, `powertop --csv`, Intel `intel_gpu_top` (`i915`/`xe`) or AMD GPU sysfs, and `pmc_core` C-state/LTR counters. | Opt-in (`sudo` / `pkexec`) |
+| **4. Reversible Tuning & Persistence** | Tests candidates one at a time and persists only approved wins using [`references/recipes.md`](skills/battery-efficiency/references/recipes.md). Never runs blind `powertop --auto-tune`. | Per approved fix |
+| **5. Durability & Quiet Floor Check** | Verifies every setting survives reconnect/reboot and prompts for a quiet baseline check *after* the agent turn ends (eliminating the agent TUI's own observer effect). | No |
+
+### Included recipes ([`references/recipes.md`](skills/battery-efficiency/references/recipes.md))
+
+- **Wi-Fi power saving** via NetworkManager (`wifi.powersave=3`) so reconnects don't revert it
+- **NVMe PCI runtime PM** via device-specific udev rules (explained separately from NVMe APST)
+- **Omarchy display & idle strategy:** disabling animated screensavers, tightening lock timers, plus a generalized `idle-dim` Omarchy service plugin recipe (auto-detecting `intel_backlight`, `amdgpu_bl*`, etc., and respecting Wayland idle inhibitors + Omarchy Stay Awake)
+- **Auditing animated bar widgets, cursor overlays, browser wakeup tabs, and unused user services**
+- **Optional NMI watchdog tuning** with explicit tradeoffs
 
 ---
+
+## Requirements
+
+- **Watts widget:** Omarchy 4 / Quattro with the Quickshell plugin system
+- **Battery Efficiency skill:** Python 3 (stdlib only) for baseline & phase scripts; optional `powertop`, `turbostat`, and `intel-gpu-tools` (Intel GPUs) for deep hardware profiling
 
 ## License
 
