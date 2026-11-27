@@ -7,7 +7,7 @@ import qs.Ui
 
 BarWidget {
     id: root
-    moduleName: "ric.watts"
+    moduleName: "omarchy-watts"
     implicitWidth: vertical ? barSize : 146
     implicitHeight: vertical ? 65 : barSize
 
@@ -22,7 +22,7 @@ BarWidget {
     // In-memory history; no periodic disk writes.
     PersistentProperties {
         id: history
-        reloadableId: "ric-watts-history"
+        reloadableId: "omarchy-watts-history"
         property var samples: []
     }
 

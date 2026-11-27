@@ -24,9 +24,9 @@ omarchy plugin add https://github.com/keylimesoda/omarchy-watts.git --enable
 Manage it later with the standard Omarchy CLI:
 
 ```bash
-omarchy plugin update ric.watts     # pull updates
-omarchy plugin disable ric.watts    # hide without removing
-omarchy plugin remove ric.watts     # uninstall
+omarchy plugin update omarchy-watts     # pull updates
+omarchy plugin disable omarchy-watts    # hide without removing
+omarchy plugin remove omarchy-watts     # uninstall
 ```
 
 ### 2. Install the Battery Efficiency skill (opt-in)
@@ -34,7 +34,7 @@ omarchy plugin remove ric.watts     # uninstall
 Omarchy plugins intentionally do not run install hooks or silently modify agent configs. Install the bundled `battery-efficiency` skill explicitly whenever you want an AI coding agent (Codex, Claude Code, Antigravity, Gemini CLI, etc.) to walk you through tuning a laptop:
 
 ```bash
-~/.config/omarchy/plugins/ric.watts/install-skill.sh
+~/.config/omarchy/plugins/omarchy-watts/install-skill.sh
 ```
 
 - Symlinks `skills/battery-efficiency` into `~/.agents/skills/` and any installed agent skill directories (`~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`).

@@ -1,9 +1,10 @@
 {
   "schemaVersion": 1,
-  "id": "ric.watts",
+  "id": "omarchy-watts",
   "name": "Watts",
   "version": "1.1.0",
   "author": "keylimesoda",
+  "license": "MIT",
   "description": "Live battery discharge watts and an always-visible two-minute sparkline. Reads sysfs directly without recurring subprocesses.",
   "kinds": ["bar-widget"],
   "entryPoints": {
