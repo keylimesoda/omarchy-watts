@@ -15,6 +15,11 @@ import shutil
 import subprocess
 import threading
 import time
+import tempfile
+import pwd
+import sys
+import signal
+from gpu_telemetry import devices, sample_xe
 from pathlib import Path
 
 
@@ -52,21 +57,53 @@ def sample_amd_gpu(out_path: Path, duration: int, stop_event: threading.Event) -
             time.sleep(1)
 
 
-def chown_tree(root: Path) -> None:
-    uid_str = os.environ.get("SUDO_UID") or os.environ.get("PKEXEC_UID")
-    gid_str = os.environ.get("SUDO_GID") or os.environ.get("PKEXEC_GID")
-    if not uid_str:
-        return
-    try:
-        uid = int(uid_str)
-        gid = int(gid_str) if gid_str else uid
-    except ValueError:
-        return
-    for p in [root, *root.rglob("*")]:
-        try:
-            os.chown(p, uid, gid)
-        except OSError:
-            pass
+def caller():
+    """Resolve the original caller; never trust a user path as root."""
+    if os.geteuid() != 0:
+        return None
+    uid = os.environ.get("SUDO_UID") or os.environ.get("PKEXEC_UID")
+    if not uid or int(uid) == 0:
+        raise SystemExit("Run via sudo or pkexec from a non-root login.")
+    user = pwd.getpwuid(int(uid))
+    return user.pw_uid, user.pw_gid
+
+def publish_ready(dest, identity):
+    # The marker is written with the requesting user's permissions.
+    if identity is None:
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "ready").write_text(str(time.time()))
+    else:
+        uid, gid = identity
+        subprocess.run([sys.executable, "-I", "-c",
+                        "import pathlib,sys,time; p=pathlib.Path(sys.argv[1]); "
+                        "p.mkdir(parents=True,exist_ok=True); (p/'ready').write_text(str(time.time()))",
+                        str(dest)], user=uid, group=gid, extra_groups=[], check=True)
+
+def publish_reports(staging, dest, identity):
+    # Staging was created privately under /tmp. Never recursively chown a
+    # caller-supplied directory. Drop privileges before touching destination.
+    if identity is not None:
+        uid, gid = identity
+        for p in staging.iterdir():
+            os.chown(p, uid, gid, follow_symlinks=False)
+        os.chown(staging, uid, gid)
+        os.setgroups([])
+        os.setgid(gid)
+        os.setuid(uid)
+    dest.mkdir(parents=True, exist_ok=True)
+    for p in staging.iterdir():
+        shutil.copyfile(p, dest / p.name)
+    shutil.rmtree(staging)
+
+def capture_pmc(out, label):
+    root = Path("/sys/kernel/debug/pmc_core")
+    for name in ("package_cstate_show", "ltr_show", "substate_residencies"):
+        src = root / name
+        if src.is_file():
+            try:
+                (out / (name + "." + label)).write_text(src.read_text(errors="replace"))
+            except OSError:
+                pass
 
 
 def main() -> None:
@@ -76,13 +113,17 @@ def main() -> None:
     parser.add_argument("--powertop-secs", type=int, default=20, help="Seconds for powertop --csv (default: 20)")
     args = parser.parse_args()
 
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
+    dest = Path(args.out).absolute()
+    identity = caller()
+    out = Path(tempfile.mkdtemp(prefix="battery-audit-", dir="/tmp"))
     log = (out / "collector.log").open("w")
 
     procs: list[subprocess.Popen] = []
     stop_event = threading.Event()
     amd_thread: threading.Thread | None = None
+    xe_thread: threading.Thread | None = None
+    cards = devices()
+    capture_pmc(out, "before")
 
     if shutil.which("turbostat"):
         iterations = max(5, args.duration // 2)
@@ -106,42 +147,38 @@ def main() -> None:
     else:
         log.write("turbostat not installed; skipping.\n")
 
-    has_intel_gpu = any(
-        Path(driver).is_dir() and any(Path(driver).glob("0000:*"))
-        for driver in ("/sys/bus/pci/drivers/i915", "/sys/bus/pci/drivers/xe")
-    )
-    if shutil.which("intel_gpu_top") and has_intel_gpu:
-        procs.append(
-            subprocess.Popen(
-                [
-                    "intel_gpu_top",
-                    "-J",
-                    "-s",
-                    "1000",
-                    "-n",
-                    str(args.duration + 1),
-                    "-o",
-                    str(out / "gpu.json"),
-                ],
-                stdout=log,
-                stderr=log,
-            )
-        )
-    elif list(Path("/sys/class/drm").glob("card*/device/gpu_busy_percent")):
-        amd_thread = threading.Thread(
-            target=sample_amd_gpu,
-            args=(out / "amd_gpu.jsonl", args.duration, stop_event),
-            daemon=True,
-        )
+    # i915 and Xe use different interfaces. Both may coexist.
+    i915 = [card for card, dev, driver in cards if driver == "i915"]
+    if shutil.which("intel_gpu_top") and i915:
+        procs.append(subprocess.Popen(
+            ["intel_gpu_top", "-d", "drm:/dev/dri/" + i915[0], "-J", "-s", "2000",
+             "-o", str(out / "gpu.json")], stdout=log, stderr=log))
+    if any(driver == "xe" for _, _, driver in cards):
+        xe_thread = threading.Thread(target=sample_xe,
+            args=(out / "xe_gpu.jsonl", args.duration, stop_event, cards), daemon=True)
+        xe_thread.start()
+    if list(Path("/sys/class/drm").glob("card*/device/gpu_busy_percent")):
+        amd_thread = threading.Thread(target=sample_amd_gpu,
+            args=(out / "amd_gpu.jsonl", args.duration, stop_event), daemon=True)
         amd_thread.start()
-    else:
-        log.write("No supported Intel/AMD GPU sampler active; skipping GPU sampling.\n")
 
-    (out / "ready").write_text(str(time.time()))
+    publish_ready(dest, identity)
+    deadline = time.monotonic() + args.duration
+    while time.monotonic() < deadline:
+        time.sleep(min(1, max(0, deadline-time.monotonic())))
+    stop_event.set()
+    for thread in (xe_thread, amd_thread):
+        if thread is not None:
+            thread.join(timeout=5)
+    # End continuous collectors at the requested wall-clock deadline.
+    for p in procs:
+        if p.poll() is None:
+            p.send_signal(signal.SIGINT)
+    capture_pmc(out, "after")
 
     for p in procs:
         try:
-            p.wait(timeout=args.duration + 25)
+            p.wait(timeout=5)
         except subprocess.TimeoutExpired:
             p.terminate()
             p.wait(timeout=5)
@@ -191,8 +228,8 @@ def main() -> None:
 
     (out / "done").write_text(str(time.time()))
     log.close()
-    chown_tree(out)
-    print("Read-only audit reports saved to", out, flush=True)
+    publish_reports(out, dest, identity)
+    print("Read-only audit reports saved to", dest, flush=True)
 
 
 if __name__ == "__main__":
