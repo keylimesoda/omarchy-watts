@@ -16,6 +16,7 @@ import statistics
 import subprocess
 import time
 from pathlib import Path
+from platform_inventory import inventory
 
 
 def read_text(path: Path) -> str:
@@ -304,7 +305,7 @@ def omarchy_summary() -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Zero-root laptop battery efficiency snapshot.")
-    parser.add_argument("--seconds", type=int, default=12, help="Sampling window in seconds (default: 12)")
+    parser.add_argument("--seconds", type=int, default=60, help="Sampling window in seconds (default: 60)")
     parser.add_argument("--json", action="store_true", help="Output raw JSON only")
     args = parser.parse_args()
 
@@ -341,6 +342,7 @@ def main() -> None:
 
     report = {
         "hardware": hardware_info(),
+        "platform_inventory": inventory(),
         "batteries": battery_metadata(bats),
         "sampling": {
             "seconds": round(dt, 2),
@@ -356,7 +358,7 @@ def main() -> None:
         "omarchy": omarchy_summary(),
         "diagnostic_tools": {
             tool: bool(shutil.which(tool))
-            for tool in ("powertop", "turbostat", "intel_gpu_top", "nvme", "edid-decode", "brightnessctl")
+            for tool in ("powertop", "turbostat", "intel_gpu_top", "gputop", "nvme", "edid-decode", "brightnessctl")
         },
     }
 
