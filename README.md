@@ -73,7 +73,7 @@ Distilled from a real ThinkPad X1 Nano (i5-1130G7, Omarchy / Hyprland) tuning se
 |---|---|---|
 | **1. Hardware & Policy Snapshot** | Runs `scripts/snapshot.py` to check laptop/panel model (IPS vs. OLED), battery health, power profile, governor/EPP, Wi-Fi `power_save`, NVMe/audio PM, measured delta CPU, and Omarchy plugins/services. | No |
 | **2. Workspace A/B Isolation** | Runs `scripts/audit-phases.py` (visible windows → temporary empty Hyprland workspace → restored) to separate compositor/TUI/overlay rendering from background drain. | No |
-| **3. Deep Hardware Audit** | Optional `scripts/audit-collect.py` running read-only `turbostat`, `powertop --csv`, Intel `intel_gpu_top` (`i915`/`xe`) or AMD GPU sysfs, and `pmc_core` C-state/LTR counters. | Opt-in (`sudo` / `pkexec`) |
+| **3. Deep Hardware Audit** | Optional `scripts/audit-collect.py` running read-only `turbostat`, `powertop --csv`, Intel `intel_gpu_top` (i915) or per-GT Xe sysfs or AMD GPU sysfs, and `pmc_core` C-state/LTR counters. | Opt-in (`sudo` / `pkexec`) |
 | **4. Reversible Tuning & Persistence** | Tests candidates one at a time and persists only approved wins using [`references/recipes.md`](skills/battery-efficiency/references/recipes.md). Never runs blind `powertop --auto-tune`. | Per approved fix |
 | **5. Durability & Quiet Floor Check** | Verifies every setting survives reconnect/reboot and prompts for a quiet baseline check *after* the agent turn ends (eliminating the agent TUI's own observer effect). | No |
 
@@ -86,6 +86,10 @@ Distilled from a real ThinkPad X1 Nano (i5-1130G7, Omarchy / Hyprland) tuning se
 - **Optional NMI watchdog tuning** with explicit tradeoffs
 
 ---
+
+## Panther Lake and modern OLED laptops
+
+The skill now inventories the actual GPU driver and hybrid CPU policies, detects power-management services, supports battery-only quiet sampling and longer repeated A/B/A tests, and includes separate Xe, hybrid Intel and OLED/VRR experiment guides. Optional workload and suspend scripts capture whole-battery energy; no new policy is enabled automatically. Use the same workload and display settings on factory Fedora and Omarchy. Run hardware-independent tests with `python3 -m unittest discover -s skills/battery-efficiency/tests -v`.
 
 ## Requirements
 
