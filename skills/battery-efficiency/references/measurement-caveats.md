@@ -51,3 +51,7 @@ Keep these caveats front of mind during every audit so conclusions stay honest a
 
 - **Intel:** Look at `turbostat` `Pkg%pc8`, `Pk%pc10`, `GFX%rc6`, plus `/sys/kernel/debug/pmc_core/{package_cstate_show,ltr_show,substate_residencies}` and `i915_edp_psr_status`. Note that `Pk%pc10 = 0` during a short active measurement does not prove C10 is blocked if `package_cstate_show` shows non-zero lifetime C10 residency.
 - **AMD (Ryzen Mobile):** Package C-state reporting in `turbostat` differs from Intel (modern Ryzen relies heavily on core C6, SMU power gating, and s0ix; `PkgWatt` and `amdgpu` `gpu_busy_percent` + `hwmon` `power1_average` are often more informative than Intel-specific `pmc_core` counters). Check `amd_pstate` mode (`/sys/devices/system/cpu/amd_pstate/status`) and `energy_performance_preference`.
+
+## 9. Quiet versus diagnostic measurement
+
+Separate 30 s settling from at least 60 s measurement; repeat and report variance. Quiet mode avoids workspace queries and process scans; disable Watts itself for a widget-overhead A/B. A faster poll cannot create fresh EC samples. Xe telemetry can wake the device; use five-second diagnostic sampling and do not combine diagnostic and quiet wattage as if they were equivalent. On OLED, match content luminance across workspace phases or explicitly label the confound. The earlier observer-effect figures are Nano observations, not universal constants.
