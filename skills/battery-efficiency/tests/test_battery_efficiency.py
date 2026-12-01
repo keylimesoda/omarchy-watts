@@ -1,7 +1,11 @@
 """Hardware-independent regression tests: python3 -m unittest discover -s skills/battery-efficiency/tests -v"""
 import importlib.util
+import os
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -18,6 +22,7 @@ def load(name):
 
 benchmark = load("benchmark-workloads")
 suspend = load("audit-suspend")
+collect = load("audit-collect")
 
 class TelemetryTests(unittest.TestCase):
     def test_driver_discovery_and_gt_layout(self):
@@ -85,6 +90,57 @@ class EnergyTests(unittest.TestCase):
         self.assertEqual(result["estimated_suspended_seconds"], 3595)
         after["boot_id"] = "different"
         self.assertIsNone(suspend.compare(before, after)["energy_loss_wh"])
+
+    def test_summarize_short(self):
+        out = benchmark.summarize([{"t": 0, "watts": 3, "energy_wh": 40}])
+        self.assertFalse(out["valid"])
+        self.assertIsNone(out["integrated_joules"])
+
+
+class CollectorTests(unittest.TestCase):
+    def test_publish_reports_skips_symlinks_and_removes_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging = root / "staging"
+            dest = root / "nested" / "dest"
+            staging.mkdir()
+            (staging / "turbostat.tsv").write_text("ok\n")
+            secret = root / "secret.txt"
+            secret.write_text("do-not-copy\n")
+            (staging / "leak.txt").symlink_to(secret)
+            collect.publish_reports(staging, dest, None)
+            self.assertFalse(staging.exists())
+            self.assertEqual((dest / "turbostat.tsv").read_text(), "ok\n")
+            self.assertFalse((dest / "leak.txt").exists())
+
+    def test_sigterm_cleans_staging_dir(self):
+        before = set(Path("/tmp").glob("battery-audit-*"))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out"
+            env = dict(os.environ, PATH="/nonexistent")
+            proc = subprocess.Popen(
+                [sys.executable, str(SCRIPTS / "audit-collect.py"),
+                 "--out", str(dest), "--duration", "30", "--powertop-secs", "0"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not (dest / "ready").exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue((dest / "ready").exists())
+                proc.send_signal(signal.SIGTERM)
+                code = proc.wait(timeout=10)
+                self.assertEqual(code, 128 + signal.SIGTERM)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+        after = set(Path("/tmp").glob("battery-audit-*"))
+        self.assertEqual(after - before, set())
 
 if __name__ == "__main__":
     unittest.main()

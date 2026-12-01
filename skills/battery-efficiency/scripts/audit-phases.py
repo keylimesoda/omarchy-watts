@@ -130,10 +130,11 @@ def main() -> None:
     parser.add_argument("--no-switch", action="store_true", help="Measure current workspace only without switching")
     args = parser.parse_args()
 
-    if min(args.active_secs, args.empty_secs, args.restored_secs, args.repeats) <= 0 or args.interval <= 0 or args.settle_secs < 0:
-        parser.error("durations, repeats and interval must be positive; settle may be zero")
     if args.quiet:
         args.no_switch = True
+    durations = [args.active_secs] if args.no_switch else [args.active_secs, args.empty_secs, args.restored_secs]
+    if min(*durations, args.repeats) <= 0 or args.interval <= 0 or args.settle_secs < 0:
+        parser.error("durations, repeats and interval must be positive; settle may be zero")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 

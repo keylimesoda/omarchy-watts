@@ -33,6 +33,10 @@ def state(bats):
             "watts": sum(watts) if valid else None}
 
 def summarize(samples):
+    if len(samples) < 2:
+        return {"elapsed_seconds": 0.0, "valid": False,
+                "integrated_joules": None, "energy_counter_joules": None,
+                "average_watts": None, "median_watts": None}
     elapsed = samples[-1]["t"] - samples[0]["t"]
     valid = all(s["watts"] is not None for s in samples)
     integral = sum((b["t"]-a["t"])*(a["watts"]+b["watts"])/2
@@ -89,12 +93,14 @@ def main():
                 proc.wait()
     summary=summarize(samples)
     summary["returncode"]=proc.returncode if proc else None
-    if a.tokens and summary["valid"] and summary["returncode"] in (None,0) and summary["integrated_joules"]:
+    if a.tokens and summary["valid"] and summary["returncode"] in (None,0) and summary["integrated_joules"] and summary["elapsed_seconds"] > 0:
         summary["tokens_per_joule"]=a.tokens/summary["integrated_joules"]
         summary["tokens_per_second"]=a.tokens/summary["elapsed_seconds"]
     result={"label":a.label,"command":cmd,"tokens":a.tokens,"summary":summary,"samples":samples,
             "caveat":"EC lag biases short workloads; repeat identical workloads for minutes and compare energy counter and integral."}
-    Path(a.out).write_text(json.dumps(result,indent=2)+"\n")
+    out_path = Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result,indent=2)+"\n")
     print(json.dumps(summary,indent=2))
     if not summary["valid"] or summary["returncode"] not in (None,0):
         raise SystemExit(1)

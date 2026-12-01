@@ -44,6 +44,7 @@ def main():
     a=p.parse_args()
     path=Path(a.out)
     if a.mode=="before":
+        path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x") as f:
             json.dump({"before":snapshot()},f,indent=2)
     else:
