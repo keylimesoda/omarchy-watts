@@ -1,6 +1,6 @@
 # Durable & Reversible Battery Tuning Recipes
 
-Always test a change reversibly first when practical, measure for 20–30 seconds to clear battery sensor lag, and persist only changes the user approves.
+Always capture the exact initial runtime value, configuration file contents/existence and service state before any experiment. Settle for 30 seconds, then measure at least 60 seconds and repeat. Persist only changes the user approves. Revert examples below illustrate common original defaults; substitute captured values, restore backed-up files (or remove only newly created files), and verify readback. If a configuration file already exists, do not overwrite or remove it blindly.
 
 ---
 
@@ -329,3 +329,7 @@ Disable/remove later with `omarchy plugin disable local.idle-dim`.
 - **Unused user services:** Check `systemctl --user --type=service --state=running`. Look for dictation overlays (e.g., `voxtype`), clipboard pollers, or sync agents the user does not use. Always explain what a service does before offering `systemctl --user disable --now <unit>`.
 - **Hyprland effects:** Test `dim_inactive`, blur, or animations individually using runtime `hyprctl` calls and restore immediately if package/GPU watts do not drop measurably.
 - **Browser wakeups:** When PowerTOP shows high wakeups from Chromium/Edge/Firefox GPU or renderer processes, recommend enabling **Sleeping Tabs** / **Efficiency Mode** / **Memory Saver** or identifying noisy pinned tabs rather than killing the browser blindly.
+
+## Hybrid Intel, Xe and OLED
+
+See [intel-hybrid.md](intel-hybrid.md), [intel-xe.md](intel-xe.md), and [oled-vrr.md](oled-vrr.md). No automated frequency cap, service installation or panel-mode changes are performed.
