@@ -248,6 +248,23 @@ def main() -> None:
             except OSError as exc:
                 log.write(f"{psr}: {exc}\n")
 
+        for amd_psr in sorted(Path("/sys/kernel/debug/dri").glob("*/eDP-*/psr_state")):
+            try:
+                (out / "amd-panel-self-refresh.txt").write_text(amd_psr.read_text(errors="replace"))
+                break
+            except OSError as exc:
+                log.write(f"{amd_psr}: {exc}\n")
+
+        amd_pmc = Path("/sys/kernel/debug/amd_pmc")
+        if amd_pmc.is_dir():
+            for name in ("s0ix_stats", "smu_fw_info"):
+                src = amd_pmc / name
+                if src.is_file():
+                    try:
+                        (out / f"amd_pmc_{name}.txt").write_text(src.read_text(errors="replace"))
+                    except OSError as exc:
+                        log.write(f"{src}: {exc}\n")
+
         (out / "done").write_text(str(time.time()))
         log.close()
         publish_reports(out, dest, identity)

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+TOOLS="$SCRIPT_DIR/skills/battery-efficiency/scripts"
+
+if command -v omarchy-watts-tune >/dev/null 2>&1; then
+  export OMARCHY_WATTS_CMD="omarchy-watts-tune"
+else
+  export OMARCHY_WATTS_CMD="$0"
+fi
+
+usage() {
+  cat <<USAGE
+Watts for Omarchy — Composable Laptop Battery Optimizer
+Usage: $(basename "$0") [command] [args...]
+
+Run with no arguments to launch the interactive TUI wizard.
+
+Start Here (zero root, works on AC or battery):
+  wizard           Interactive TUI menu composing all tools (default)
+  doctor           8-second health & efficiency triage (--share, --json)
+  tune             Apply, preview, verify, or undo safe fixes (list|plan|apply|status|revert)
+
+Measure Your Display & Desktop (zero root, reversible):
+  themes           Score & rank Omarchy themes for OLED vs. IPS power (--measure-live)
+  display          Measure brightness power curve & keyboard LEDs (--inspect, --keyboard)
+  visuals          Measure Hyprland blur/animations/shadows/VFR & plugin tax (--inspect, --plugins)
+
+Deep Lab Profiling (for unexplained draw):
+  snapshot         Full raw hardware, CPU/GPU policy & Omarchy JSON snapshot
+  phases           Controlled A/B Hyprland workspace isolation & --quiet baseline
+  workloads        Fixed-duration or fixed-command battery energy benchmark
+  suspend          Before/after overnight suspend energy & S0ix residency check
+
+Setup:
+  install-cli      Symlink 'omarchy-watts-tune' into ~/.local/bin for easy PATH access
+  uninstall-cli    Remove ~/.local/bin/omarchy-watts-tune symlink
+
+Quick Examples:
+  $OMARCHY_WATTS_CMD                        # guided interactive menu
+  $OMARCHY_WATTS_CMD doctor                 # fast triage + next steps
+  $OMARCHY_WATTS_CMD themes                 # rank installed Omarchy themes
+  $OMARCHY_WATTS_CMD display                # find your screen's brightness knee
+  $OMARCHY_WATTS_CMD tune revert --all      # undo all applied tweaks cleanly
+USAGE
+}
+
+install_cli() {
+  local bin_dir="${HOME}/.local/bin"
+  local link="${bin_dir}/omarchy-watts-tune"
+  mkdir -p "$bin_dir"
+  ln -sf "$SCRIPT_DIR/omarchy-watts-tune" "$link"
+  echo "Installed CLI symlink: $link -> $SCRIPT_DIR/omarchy-watts-tune"
+  case ":$PATH:" in
+    *":$bin_dir:"*) echo "Ready! Run 'omarchy-watts-tune' from any terminal." ;;
+    *) echo "Note: add '$bin_dir' to your PATH to run 'omarchy-watts-tune' directly." ;;
+  esac
+}
+
+uninstall_cli() {
+  local link="${HOME}/.local/bin/omarchy-watts-tune"
+  if [[ -L "$link" ]]; then
+    rm -f "$link"
+    echo "Removed CLI symlink: $link"
+  else
+    echo "No symlink found at $link."
+  fi
+}
+
+cmd="${1:-wizard}"
+if (( $# > 0 )); then shift; fi
+
+case "$cmd" in
+  -h|--help|help) usage ;;
+  install-cli)    install_cli ;;
+  uninstall-cli)  uninstall_cli ;;
+  wizard)         exec python3 "$TOOLS/wizard.py" "$@" ;;
+  doctor)         exec python3 "$TOOLS/doctor.py" "$@" ;;
+  tune)           exec python3 "$TOOLS/tune.py" "$@" ;;
+  display)        exec python3 "$TOOLS/audit-display.py" "$@" ;;
+  themes)         exec python3 "$TOOLS/audit-themes.py" "$@" ;;
+  visuals)        exec python3 "$TOOLS/audit-visuals.py" "$@" ;;
+  snapshot)       exec python3 "$TOOLS/snapshot.py" "$@" ;;
+  phases)         exec python3 "$TOOLS/audit-phases.py" "$@" ;;
+  workloads)      exec python3 "$TOOLS/benchmark-workloads.py" "$@" ;;
+  suspend)        exec python3 "$TOOLS/audit-suspend.py" "$@" ;;
+  *)
+    echo "Unknown command: $cmd" >&2
+    echo "Run '$(basename "$0") --help' to see available commands." >&2
+    exit 1
+    ;;
+esac

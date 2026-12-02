@@ -7,30 +7,25 @@ import statistics
 import subprocess
 import time
 from pathlib import Path
-from gpu_telemetry import number, read
+from battery import battery_energy_uwh, battery_watts_sample, discover_system_batteries
+from gpu_telemetry import read
+
 
 def batteries(root=Path("/sys/class/power_supply")):
-    return [p for p in sorted(root.iterdir())
-            if read(p / "type") == "Battery" and read(p / "scope") != "Device"
-            and read(p / "present") != "0"] if root.is_dir() else []
+    return discover_system_batteries(root)
+
 
 def state(bats):
     statuses = [read(b / "status") for b in bats]
-    energy = [number(b / "energy_now") for b in bats]
-    watts = []
-    for b, status in zip(bats, statuses):
-        if status != "Discharging":
-            continue
-        p = number(b / "power_now")
-        if p is None:
-            i, v = number(b / "current_now"), number(b / "voltage_now")
-            p = abs(i*v)/1e6 if i is not None and v is not None else None
-        watts.append(abs(p)/1e6 if p is not None else None)
-    valid = bool(watts) and all(w is not None for w in watts) and not any(
-        s == "Charging" for s in statuses)
-    return {"t": time.monotonic(), "epoch": time.time(), "statuses": statuses,
-            "energy_wh": sum(energy)/1e6 if energy and all(e is not None for e in energy) else None,
-            "watts": sum(watts) if valid else None}
+    energy = [battery_energy_uwh(b) for b in bats]
+    _st, watts = battery_watts_sample(bats)
+    return {
+        "t": time.monotonic(),
+        "epoch": time.time(),
+        "statuses": statuses,
+        "energy_wh": sum(energy) / 1e6 if energy and all(e is not None for e in energy) else None,
+        "watts": watts,
+    }
 
 def summarize(samples):
     if len(samples) < 2:

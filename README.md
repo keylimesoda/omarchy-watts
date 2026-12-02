@@ -3,7 +3,7 @@
 [![Built for Omarchy: Plugin](https://raw.githubusercontent.com/tcballard/omarchy-badges/4efe66ad2c5ebc9ed46b32858be1ff89ad5ae525/badges/v1/omarchy-plugin.svg)](https://github.com/tcballard/omarchy-badges)
 [![Compatible with Omarchy 4.x](https://raw.githubusercontent.com/tcballard/omarchy-badges/4efe66ad2c5ebc9ed46b32858be1ff89ad5ae525/badges/v1/compatibility/omarchy-4.x.svg)](https://github.com/tcballard/omarchy-badges)
 
-An always-visible battery discharge wattage meter and two-minute sparkline for the [Omarchy](https://omarchy.org/) status bar, paired with an opt-in AI agent skill (`battery-efficiency`) and read-only diagnostic scripts for replicating systematic Linux laptop battery tuning.
+An always-visible battery discharge wattage meter and two-minute sparkline for the [Omarchy](https://omarchy.org/) status bar, paired with a composable suite of single-purpose Linux laptop battery tools, an interactive TUI wizard (`omarchy-watts-tune`), and an opt-in AI agent skill (`battery-efficiency`).
 
 ![Watts bar widget showing 5.8 W live discharge and a two-minute sparkline](docs/preview.png)
 
@@ -29,9 +29,32 @@ omarchy plugin disable omarchy-watts    # hide without removing
 omarchy plugin remove omarchy-watts     # uninstall
 ```
 
-### 2. Install the Battery Efficiency skill (opt-in)
+### 2. Optimize your laptop out of the box (Interactive Wizard or Single-Purpose CLI)
 
-Omarchy plugins intentionally do not run install hooks or silently modify agent configs. Install the bundled `battery-efficiency` skill explicitly whenever you want an AI coding agent (Codex, Claude Code, Antigravity, Gemini CLI, etc.) to walk you through tuning a laptop:
+No AI agent required—optionally add `omarchy-watts-tune` to `~/.local/bin` and launch the interactive wizard (uses `gum` automatically if installed, or clean terminal prompts):
+
+```bash
+~/.config/omarchy/plugins/omarchy-watts/omarchy-watts-tune install-cli
+omarchy-watts-tune
+```
+
+Or invoke any single-purpose tool directly:
+
+```bash
+omarchy-watts-tune doctor                    # 8-second zero-root triage (works on AC or battery)
+omarchy-watts-tune themes                    # rank installed Omarchy themes for OLED vs. IPS power
+omarchy-watts-tune display --inspect         # instant backlight, keyboard LED & ambient light sensor check
+omarchy-watts-tune display                   # sweep brightness steps to find your panel's efficiency knee
+omarchy-watts-tune visuals                   # measure Hyprland blur/animations/shadows/VFR one at a time
+omarchy-watts-tune tune list                 # inspect safe reversible fixes
+omarchy-watts-tune tune apply wifi-powersave omarchy-idle idle-dim-service
+omarchy-watts-tune tune revert --all         # exact transactional rollback of any/all applied tweaks
+omarchy-watts-tune doctor --share            # redacted Markdown hardware card for sharing
+```
+
+### 3. Optional: Install the AI Agent Skill (`battery-efficiency`)
+
+Omarchy plugins intentionally do not run install hooks or silently modify agent configs. Install the bundled `battery-efficiency` skill explicitly whenever you want an AI coding agent (Codex, Claude Code, Antigravity, Gemini CLI, etc.) to drive deeper tuning sessions:
 
 ```bash
 ~/.config/omarchy/plugins/omarchy-watts/install-skill.sh
@@ -41,13 +64,39 @@ Omarchy plugins intentionally do not run install hooks or silently modify agent 
 - Prefer a standalone copy? Run `install-skill.sh --copy`.
 - Want to remove it? Run `install-skill.sh --uninstall`.
 
-### 3. Audit a laptop on battery
-
-Unplug AC power, open a new session in your coding agent, and ask:
+Then unplug AC power, open a new agent session, and ask:
 
 > *"Audit my laptop's battery efficiency and see how low we can get idle and light-browsing draw."*
 
-The skill will guide you step-by-step—starting with zero-root checks, isolating visible rendering from background wakeups, optionally profiling with `turbostat` / `powertop` / GPU residency, testing changes reversibly one at a time, and persisting only verified wins.
+---
+
+## Composable Single-Purpose Tools
+
+Every capability lives in a small, zero-dependency Python 3 stdlib script under [`skills/battery-efficiency/scripts/`](skills/battery-efficiency/scripts/) with both human-readable output and `--json`, composed by `wizard.py` and `SKILL.md`:
+
+| Tool | What it does | Root required? |
+|---|---|---|
+| **`doctor.py`** | 8-second triage grading `QUICK_WIN`, `ADVISORY`, `NEEDS_AUDIT`, and `PASS` across Wi-Fi, NVMe, Omarchy idle/plugins, Hyprland VFR/blur, AMD `amd_pstate`, NVIDIA/hybrid dGPU `D3cold`, VA-API video decode, and OLED/IPS themes. Includes `--share` Markdown card. | No |
+| **`tune.py`** | Transactional recipe engine (`list` / `plan` / `apply` / `status` / `revert --all`). Backs up original files and runtime state to `~/.local/state/omarchy-watts/applied.json` before every change. Includes one-step `local.idle-dim` service installer. | Only for `/etc` recipes |
+| **`audit-display.py`** | Reversible brightness sweep (`15% → 100%` + optional DPMS screen-off and keyboard backlight sweep) mapping watts and estimated battery hours to find your display's efficiency knee. | No |
+| **`audit-themes.py`** | Parses `colors.toml` across `/usr/share/omarchy/themes` and `~/.config/omarchy/themes`, scores linear luminance and OLED RGB subpixel power weighting, gives honest IPS vs. OLED advice, and supports reversible `--measure-live` A/B theme tests. | No |
+| **`audit-visuals.py`** | Reversibly A/B tests Hyprland `blur`, `animations`, `shadow`, `misc:vfr`, and third-party Omarchy plugins one at a time, producing a "Keep vs. Cut" scorecard. | No |
+| **`snapshot.py`** | Full raw hardware, per-policy CPU, GPU driver/runtime PM, panel, battery, and Omarchy JSON snapshot. | No |
+| **`audit-phases.py`** | Controlled A/B Hyprland workspace isolation (active → empty → restored) and battery-only `--quiet` baseline sampling. | No |
+| **`audit-collect.py`** | Opt-in read-only hardware collector: `turbostat`, `powertop --csv`, Intel `i915` (`intel_gpu_top`), Intel `xe` per-GT sysfs, AMD `amdgpu` sysfs/hwmon, Intel `pmc_core`, AMD `amd_pmc`, and eDP PSR. | Opt-in (`sudo` / `pkexec`) |
+| **`benchmark-workloads.py` & `audit-suspend.py`** | Repeatable fixed-workload joule/watt measurement and overnight before/after suspend & S0ix energy accounting (supporting both `energy_now` and `charge_now * voltage_now` batteries). | No |
+
+---
+
+## Hardware & Platform Support
+
+Built on evidence from real ThinkPad X1 Nano (Intel i915 IPS) and Panther Lake (Intel Xe OLED) tuning sessions, extended with dedicated capability-based checks and reference guides for:
+
+- **Intel (Tiger Lake / Alder / Meteor / Lunar / Panther Lake):** `i915` + `xe` per-GT telemetry, per-policy hybrid CPU inventory, `pmc_core` C-states/LTR, and `intel-lpmd` ([`intel-xe.md`](skills/battery-efficiency/references/intel-xe.md), [`intel-hybrid.md`](skills/battery-efficiency/references/intel-hybrid.md))
+- **AMD Ryzen Mobile:** `amd_pstate` (`active`/`guided`), `amd_pmc` S0ix suspend residency, `amdgpu` busy/power/PSR/ABM ([`amd-ryzen.md`](skills/battery-efficiency/references/amd-ryzen.md))
+- **Hybrid Graphics / NVIDIA Optimus:** PCI discrete GPU `D3cold` (`runtime_status`) checks, `AQ_DRM_DEVICES`, NVIDIA RTD3 params, and open `/dev/nvidia*` process holder detection ([`hybrid-gpu.md`](skills/battery-efficiency/references/hybrid-gpu.md))
+- **OLED, IPS & High-Refresh / VRR Displays:** Conservative EDID panel classification, brightness knee profiling, Omarchy theme OLED subpixel scoring, and matched-content VRR testing ([`oled-vrr.md`](skills/battery-efficiency/references/oled-vrr.md))
+- **Broad Battery Driver Compatibility:** Shared `battery.py` handles dual-battery ThinkPads, signed `current_now`/`power_now` (e.g., Apple Silicon `macsmc-battery`), `charge_now * voltage_now` fallback when `energy_now` is absent, and ignores `scope=Device` peripheral batteries.
 
 ---
 
@@ -61,40 +110,22 @@ Designed to stay out of the way and never become part of the battery drain itsel
 - **Readable scale:** fixed 0–20 W range under normal loads (auto-expanding in 10 W steps on heavier draw) with a subtle dotted **5 W reference line**, theme-matched foreground ink, horizontal and vertical bar support, and visible gaps across suspend or AC transitions.
 - **Honest AC state:** displays `AC` while plugged in because battery discharge cannot measure total wall consumption.
 
-> **Sensor lag tip:** Many laptop embedded controllers refresh their battery power register every 5–10 seconds even when polled faster. Wait 20–30 seconds for each experiment to settle before judging the result.
+> **Sensor lag tip:** Many laptop embedded controllers refresh their battery power register every 5–10 seconds even when polled faster. Wait 25–30 seconds for each experiment to settle before judging the result.
 
 ---
 
-## The Battery Efficiency Skill
+## Development & Tests
 
-Distilled from a real ThinkPad X1 Nano (i5-1130G7, Omarchy / Hyprland) tuning session that cut idle and light-use draw from **~12 W (~4 h)** down to **~3.6 W (~8+ h)** without giving up the desktop theme:
+Run the hardware-independent regression test suite:
 
-| Phase | What it does | Requires root? |
-|---|---|---|
-| **1. Hardware & Policy Snapshot** | Runs `scripts/snapshot.py` to check laptop/panel model (IPS vs. OLED), battery health, power profile, governor/EPP, Wi-Fi `power_save`, NVMe/audio PM, measured delta CPU, and Omarchy plugins/services. | No |
-| **2. Workspace A/B Isolation** | Runs `scripts/audit-phases.py` (visible windows → temporary empty Hyprland workspace → restored) to separate compositor/TUI/overlay rendering from background drain. | No |
-| **3. Deep Hardware Audit** | Optional `scripts/audit-collect.py` running read-only `turbostat`, `powertop --csv`, Intel `intel_gpu_top` (i915) or per-GT Xe sysfs or AMD GPU sysfs, and `pmc_core` C-state/LTR counters. | Opt-in (`sudo` / `pkexec`) |
-| **4. Reversible Tuning & Persistence** | Tests candidates one at a time and persists only approved wins using [`references/recipes.md`](skills/battery-efficiency/references/recipes.md). Never runs blind `powertop --auto-tune`. | Per approved fix |
-| **5. Durability & Quiet Floor Check** | Verifies every setting survives reconnect/reboot and prompts for a quiet baseline check *after* the agent turn ends (eliminating the agent TUI's own observer effect). | No |
-
-### Included recipes ([`references/recipes.md`](skills/battery-efficiency/references/recipes.md))
-
-- **Wi-Fi power saving** via NetworkManager (`wifi.powersave=3`) so reconnects don't revert it
-- **NVMe PCI runtime PM** via device-specific udev rules (explained separately from NVMe APST)
-- **Omarchy display & idle strategy:** disabling animated screensavers, tightening lock timers, plus a generalized `idle-dim` Omarchy service plugin recipe (auto-detecting `intel_backlight`, `amdgpu_bl*`, etc., and respecting Wayland idle inhibitors + Omarchy Stay Awake)
-- **Auditing animated bar widgets, cursor overlays, browser wakeup tabs, and unused user services**
-- **Optional NMI watchdog tuning** with explicit tradeoffs
-
----
-
-## Panther Lake and modern OLED laptops
-
-The skill now inventories the actual GPU driver and hybrid CPU policies, detects power-management services, supports battery-only quiet sampling and longer repeated A/B/A tests, and includes separate Xe, hybrid Intel and OLED/VRR experiment guides. Optional workload and suspend scripts capture whole-battery energy; no new policy is enabled automatically. Use the same workload and display settings on factory Fedora and Omarchy. Run hardware-independent tests with `python3 -m unittest discover -s skills/battery-efficiency/tests -v`.
+```bash
+python3 -m unittest discover -s skills/battery-efficiency/tests -v
+```
 
 ## Requirements
 
 - **Watts widget:** Omarchy 4 / Quattro with the Quickshell plugin system
-- **Battery Efficiency skill:** Python 3 (stdlib only) for baseline & phase scripts; optional `powertop`, `turbostat`, and `intel-gpu-tools` (Intel GPUs) for deep hardware profiling
+- **Battery Efficiency tools & skill:** Python 3.11+ (stdlib only); optional `gum` (TUI menus), `brightnessctl` (display/keyboard sweeps & `idle-dim`), `edid-decode` (panel model), `vainfo` (VA-API check), and `powertop` / `turbostat` / `intel-gpu-tools` for opt-in deep profiling
 
 ## License
 

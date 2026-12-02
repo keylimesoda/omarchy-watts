@@ -1,8 +1,27 @@
 """Capability-based Linux platform inventory; no privileged writes."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
 from gpu_telemetry import devices, read
-import subprocess
-import shutil
+
+
+PCI_VENDORS = {
+    "0x8086": "Intel",
+    "0x1002": "AMD",
+    "0x10de": "NVIDIA",
+    "0x106b": "Apple",
+    "0x5143": "Qualcomm",
+}
+
+OLED_TOKENS = ("oled", "amoled", "atna", "sdc4", "len41", "ne140qdm-nx", "b140qan06")
+IPS_TOKENS = ("ips", "lp13", "lp14", "n140", "nv14", "ne13", "ne140wu", "b133", "b140han", "auo", "boe")
+
 
 def command(args):
     try:
@@ -12,26 +31,279 @@ def command(args):
     except (OSError, subprocess.SubprocessError) as exc:
         return {"error": str(exc)}
 
+
 def fields(path, names):
     return {name: read(path / name) for name in names}
 
+
 def policies(root=Path("/sys/devices/system/cpu")):
+    cpufreq = root / "cpufreq"
+    if not cpufreq.is_dir():
+        return {}
     return {p.name: fields(p, (
         "affected_cpus", "related_cpus", "scaling_driver", "scaling_governor",
         "energy_performance_preference", "energy_performance_available_preferences",
         "scaling_min_freq", "scaling_max_freq", "cpuinfo_max_freq"))
-        for p in sorted((root / "cpufreq").glob("policy*"))}
+        for p in sorted(cpufreq.glob("policy*"))}
+
 
 def topology(root=Path("/sys/devices/system/cpu")):
+    if not root.is_dir():
+        return {}
     return {p.name: fields(p / "topology", ("core_id", "physical_package_id",
                 "core_type", "cluster_id", "thread_siblings_list"))
         for p in sorted(root.glob("cpu[0-9]*")) if p.is_dir()}
+
+
+def classify_panel(edid_summaries: list[str], product_name: str = "") -> dict:
+    """Classify panel technology conservatively from EDID/model evidence.
+
+    Never infers OLED solely from backlight sysfs absence; returns 'unknown'
+    whenever explicit panel-model evidence is absent.
+    """
+    haystack = " ".join([*edid_summaries, product_name]).lower()
+    oled_hits = [tok for tok in OLED_TOKENS if tok in haystack]
+    if oled_hits:
+        return {
+            "panel_type": "oled",
+            "confidence": "medium" if "oled" not in haystack else "high",
+            "evidence": oled_hits,
+        }
+    ips_hits = [tok for tok in IPS_TOKENS if tok in haystack]
+    if ips_hits:
+        return {
+            "panel_type": "ips",
+            "confidence": "medium" if "ips" not in haystack else "high",
+            "evidence": ips_hits,
+        }
+    return {
+        "panel_type": "unknown",
+        "confidence": "low",
+        "evidence": [],
+    }
+
+
+def _find_open_device_holders(dev_prefixes: tuple[str, ...], proc_root: Path = Path("/proc")) -> list[dict]:
+    """Best-effort, zero-root scan of user-owned processes holding GPU device fds."""
+    holders: dict[tuple[int, str], set[str]] = {}
+    if not proc_root.is_dir():
+        return []
+    for p in proc_root.glob("[0-9]*"):
+        fd_dir = p / "fd"
+        if not fd_dir.is_dir():
+            continue
+        try:
+            entries = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        matched: set[str] = set()
+        for fd in entries:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if any(target.startswith(prefix) for prefix in dev_prefixes):
+                matched.add(target)
+        if matched:
+            comm = read(p / "comm") or "unknown"
+            holders[(int(p.name), comm)] = matched
+    return [
+        {"pid": pid, "comm": comm, "devices": sorted(devs)}
+        for (pid, comm), devs in sorted(holders.items())
+    ]
+
+
+def gpu_power_inventory(
+    pci_root: Path = Path("/sys/bus/pci/devices"),
+    drm_root: Path = Path("/sys/class/drm"),
+    nvidia_params_path: Path = Path("/proc/driver/nvidia/params"),
+    proc_root: Path = Path("/proc"),
+) -> dict:
+    """Inspect all PCI display/3D GPUs, runtime PM state, and hybrid/NVIDIA dGPU status."""
+    gpus: list[dict] = []
+    if pci_root.is_dir():
+        for dev in sorted(pci_root.iterdir()):
+            cls = read(dev / "class") or ""
+            if not (cls.startswith("0x0300") or cls.startswith("0x0302") or cls.startswith("0x0380")):
+                continue
+            vendor_id = (read(dev / "vendor") or "").lower()
+            device_id = (read(dev / "device") or "").lower()
+            driver = None
+            driver_link = dev / "driver"
+            if driver_link.exists():
+                driver = driver_link.resolve().name
+            # 0x0302 is always a 3D controller (dGPU); NVIDIA on multi-GPU laptop is also dGPU.
+            is_3d_controller = cls.startswith("0x0302")
+            gpus.append(
+                {
+                    "bdf": dev.name,
+                    "class": cls,
+                    "vendor_id": vendor_id,
+                    "vendor": PCI_VENDORS.get(vendor_id, vendor_id or "unknown"),
+                    "device_id": device_id,
+                    "driver": driver,
+                    "boot_vga": read(dev / "boot_vga"),
+                    "is_3d_controller": is_3d_controller,
+                    "power_control": read(dev / "power/control"),
+                    "runtime_status": read(dev / "power/runtime_status"),
+                    "runtime_active_time_ms": read(dev / "power/runtime_active_time"),
+                }
+            )
+
+    # Identify discrete GPU in multi-GPU laptops (non-boot_vga, 3D controller, or NVIDIA paired with iGPU).
+    hybrid = len(gpus) > 1
+    for g in gpus:
+        g["role"] = (
+            "dgpu"
+            if (g["is_3d_controller"] or (hybrid and (g["boot_vga"] == "0" or g["vendor"] == "NVIDIA")))
+            else "igpu"
+        )
+
+    nvidia_rtd3 = None
+    nvidia_params_text = read(nvidia_params_path)
+    if nvidia_params_text:
+        m = re.search(r"DynamicPowerManagement:\s*(\S+)", nvidia_params_text)
+        if m:
+            nvidia_rtd3 = m.group(1)
+
+    active_dgpus = [g for g in gpus if g["role"] == "dgpu" and g["runtime_status"] == "active"]
+    nvidia_holders = (
+        _find_open_device_holders(("/dev/nvidia",), proc_root=proc_root)
+        if any(g["vendor"] == "NVIDIA" for g in active_dgpus)
+        else []
+    )
+
+    return {
+        "hybrid_gpu": hybrid,
+        "gpus": gpus,
+        "active_dgpus": [g["bdf"] for g in active_dgpus],
+        "nvidia_rtd3": nvidia_rtd3,
+        "aq_drm_devices": os.environ.get("AQ_DRM_DEVICES"),
+        "nvidia_open_holders": nvidia_holders,
+        "drm_drivers": [{"card": card, "device": str(dev), "driver": driver}
+                        for card, dev, driver in devices(drm_root)],
+    }
+
+
+def amd_platform_info(
+    cpu_root: Path = Path("/sys/devices/system/cpu"),
+    drm_root: Path = Path("/sys/class/drm"),
+    debug_root: Path = Path("/sys/kernel/debug"),
+) -> dict:
+    """Collect AMD Ryzen Mobile / amdgpu / amd_pmc power-management indicators."""
+    pstate = fields(cpu_root / "amd_pstate", ("status", "prefcore"))
+    abm: dict[str, str | None] = {}
+    if drm_root.is_dir():
+        for panel_savings in sorted(drm_root.glob("card*-eDP-*/amdgpu/panel_power_savings")):
+            abm[panel_savings.parents[1].name] = read(panel_savings)
+    pmc_dir = debug_root / "amd_pmc"
+    return {
+        "amd_pstate": pstate,
+        "amdgpu_abm": abm,
+        "amd_pmc_debugfs": pmc_dir.is_dir(),
+    }
+
+
+def als_sensors(iio_root: Path = Path("/sys/bus/iio/devices")) -> list[dict]:
+    """Detect ambient light sensors exposed via Linux IIO subsystem."""
+    found: list[dict] = []
+    if not iio_root.is_dir():
+        return found
+    for dev in sorted(iio_root.glob("iio:device*")):
+        raw = read(dev / "in_illuminance_raw")
+        inp = read(dev / "in_illuminance_input")
+        if raw is not None or inp is not None:
+            found.append(
+                {
+                    "device": dev.name,
+                    "name": read(dev / "name"),
+                    "illuminance_raw": raw,
+                    "illuminance_input": inp,
+                }
+            )
+    return found
+
+
+def hyprland_visual_options() -> dict:
+    """Query key Hyprland efficiency/visual options via hyprctl (zero side effects)."""
+    if not shutil.which("hyprctl"):
+        return {}
+    keys = (
+        "misc:vfr",
+        "decoration:blur:enabled",
+        "decoration:blur:passes",
+        "decoration:shadow:enabled",
+        "animations:enabled",
+        "decoration:dim_inactive",
+    )
+    out: dict = {}
+    for key in keys:
+        res = command(["hyprctl", "getoption", key, "-j"])
+        if res.get("returncode") == 0 and res.get("stdout"):
+            try:
+                parsed = json.loads(res["stdout"])
+                if "int" in parsed:
+                    out[key] = parsed["int"]
+                elif "float" in parsed:
+                    out[key] = parsed["float"]
+                elif "str" in parsed:
+                    out[key] = parsed["str"]
+            except json.JSONDecodeError:
+                pass
+    return out
+
+
+def acpi_enabled_wakeups(wakeup_path: Path = Path("/proc/acpi/wakeup")) -> list[dict]:
+    """List ACPI devices currently marked `*enabled` for system wakeup."""
+    text = read(wakeup_path)
+    if not text:
+        return []
+    enabled: list[dict] = []
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 3 and "*enabled" in parts:
+            enabled.append(
+                {
+                    "device": parts[0],
+                    "s_state": parts[1],
+                    "sysfs_node": parts[3] if len(parts) > 3 else "",
+                }
+            )
+    return enabled
+
+
+def video_decode_info(home: Path | None = None) -> dict:
+    """Inspect hardware video decode tooling and browser Wayland/VA-API flag files."""
+    home = home or Path.home()
+    flag_files: dict[str, list[str]] = {}
+    for name in ("chromium-flags.conf", "brave-flags.conf", "chrome-flags.conf", "electron-flags.conf"):
+        p = home / ".config" / name
+        if p.is_file():
+            raw = read(p) or ""
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            flag_files[name] = lines
+
+    vainfo_summary = None
+    if shutil.which("vainfo"):
+        res = command(["vainfo"])
+        out = res.get("stdout", "")
+        profiles = [ln.strip() for ln in out.splitlines() if "VAProfile" in ln and "VAEntrypointVLD" in ln]
+        vainfo_summary = {
+            "available": res.get("returncode") == 0,
+            "decode_profile_count": len(profiles),
+        }
+    return {
+        "vainfo": vainfo_summary,
+        "browser_flag_files": flag_files,
+    }
+
 
 def inventory():
     dmi = Path("/sys/class/dmi/id")
     services = ("intel-lpmd.service", "intel_lpmd.service", "thermald.service",
                 "power-profiles-daemon.service", "tlp.service", "tuned.service",
                 "tuned-ppd.service", "auto-cpufreq.service", "system76-power.service")
+    gpu_power = gpu_power_inventory()
     return {
         "bios": fields(dmi, ("bios_vendor", "bios_version", "bios_date", "product_version")),
         "os_release": read(Path("/etc/os-release")),
@@ -39,15 +311,22 @@ def inventory():
         "cpu_topology": topology(),
         "intel_pstate": fields(Path("/sys/devices/system/cpu/intel_pstate"),
                                ("status", "min_perf_pct", "max_perf_pct", "no_turbo", "hwp_dynamic_boost")),
-        "gpu_drivers": [{"card": card, "device": str(dev), "driver": driver}
-                        for card, dev, driver in devices()],
+        "amd_platform": amd_platform_info(),
+        "gpu_drivers": gpu_power["drm_drivers"],
+        "gpu_power": gpu_power,
         "power_services": command(["systemctl", "show", "--property=Id,LoadState,ActiveState,UnitFileState", *services]),
         "versions": {tool: command([tool, *args]) for tool, args in (
             ("hyprctl", ("version",)), ("glxinfo", ("-B",)),
             ("vulkaninfo", ("--summary",)), ("turbostat", ("--version",)),
             ("gputop", ("--help",))) if shutil.which(tool)},
         "monitors": command(["hyprctl", "monitors", "all", "-j"]) if shutil.which("hyprctl") else None,
+        "hyprland_options": hyprland_visual_options(),
+        "ambient_light_sensors": als_sensors(),
         "sleep_mode": read(Path("/sys/power/mem_sleep")),
-        "firmware_packages": command(["pacman", "-Q", "linux-firmware", "linux-firmware-intel", "mesa"])
-            if shutil.which("pacman") else command(["rpm", "-q", "linux-firmware", "intel-gpu-firmware", "mesa-dri-drivers"]),
+        "acpi_enabled_wakeups": acpi_enabled_wakeups(),
+        "pcie_aspm_policy": read(Path("/sys/module/pcie_aspm/parameters/policy")),
+        "snd_hda_power_save": read(Path("/sys/module/snd_hda_intel/parameters/power_save")),
+        "video_decode": video_decode_info(),
+        "firmware_packages": command(["pacman", "-Q", "linux-firmware", "linux-firmware-intel", "linux-firmware-amdgpu", "mesa"])
+            if shutil.which("pacman") else command(["rpm", "-q", "linux-firmware", "intel-gpu-firmware", "amd-gpu-firmware", "mesa-dri-drivers"]),
     }
