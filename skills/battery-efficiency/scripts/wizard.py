@@ -687,7 +687,7 @@ def _run_live_theme_ab(theme_a: str, theme_b: str, plain: bool) -> None:
             pause(plain)
 
 
-def _run_visuals_flow(plain: bool, on_battery: bool) -> None:
+def _run_visuals_flow(plain: bool, on_battery: bool, *, preset_mode: str | None = None) -> None:
     _clear_screen(plain)
     if not on_battery:
         _render_card("Desktop effects & plugins", ["Unplug AC power to measure how much battery desktop effects or bar plugins use."], plain=plain)
@@ -695,7 +695,7 @@ def _run_visuals_flow(plain: bool, on_battery: bool) -> None:
         pause(plain)
         return
 
-    mode = choose_one(
+    mode = preset_mode or choose_one(
         "What would you like to test?",
         [
             ("animations", "Test window animations (~3.5 min · opens 2 temp windows to test real motion)"),
@@ -745,6 +745,74 @@ def _run_visuals_flow(plain: bool, on_battery: bool) -> None:
         if len(actions) <= 1:
             pause(plain)
             return
+
+
+def summarize_phases_for_human(records: list[dict]) -> dict:
+    """Translate audit-phases.py records into a plain-English verdict and actionable next steps."""
+    visible_vals = [
+        r["watts_median"] for r in records
+        if r.get("phase") in ("current windows", "restored windows") and r.get("watts_median") is not None
+    ]
+    empty_recs = [r for r in records if r.get("phase") == "empty workspace" and r.get("watts_median") is not None]
+    if not visible_vals or not empty_recs:
+        return {
+            "headline": "Check incomplete",
+            "body": ["Could not compare visible windows against an empty workspace (make sure AC is unplugged)."],
+            "actions": [("back", "← Back")],
+        }
+
+    vis_w = round(sum(visible_vals) / len(visible_vals), 2)
+    emp_w = round(sum(r["watts_median"] for r in empty_recs) / len(empty_recs), 2)
+    delta = round(vis_w - emp_w, 2)
+
+    # Top CPU consumers while hidden on empty workspace (skip python3 measurement script itself)
+    bg_cpu = [
+        (pct, comm) for pct, _pid, comm in (empty_recs[-1].get("cpu") or [])
+        if comm != "python3" and pct >= 2.0
+    ][:3]
+
+    # Apps whose CPU dropped significantly when hidden
+    vis_rec = next((r for r in records if r.get("phase") == "current windows"), {})
+    emp_by_comm: dict[str, float] = {}
+    for pct, _pid, comm in (empty_recs[-1].get("cpu") or []):
+        emp_by_comm[comm] = emp_by_comm.get(comm, 0.0) + pct
+    vis_by_comm: dict[str, float] = {}
+    for pct, _pid, comm in (vis_rec.get("cpu") or []):
+        vis_by_comm[comm] = vis_by_comm.get(comm, 0.0) + pct
+    dropped = sorted(
+        ((round(v - emp_by_comm.get(c, 0.0), 1), c) for c, v in vis_by_comm.items() if v - emp_by_comm.get(c, 0.0) >= 5.0),
+        reverse=True,
+    )[:3]
+
+    body = [f"Visible windows: {vis_w:.2f} W   ·   Empty screen: {emp_w:.2f} W   ·   Difference: {delta:+.2f} W"]
+    actions: list[tuple[str, str]] = []
+
+    if delta >= 0.8:
+        headline = f"Your open windows add ~{delta:.1f} W while visible"
+        body.append("")
+        body.append("Visible rendering (animated apps, busy tabs, or compositor effects) is a major factor.")
+        if dropped:
+            body.append("Busiest while visible: " + ", ".join(f"{c} (-{d:.0f}% CPU hidden)" for d, c in dropped))
+        actions.append(("visuals", "Test desktop animations & bar plugins"))
+        actions.append(("bright_curve", "Find your screen's sweet-spot brightness (~5 min)"))
+    elif emp_w >= 6.0:
+        headline = f"Background activity is driving your {emp_w:.1f} W draw"
+        body.append("")
+        body.append("Hiding your windows barely changed wattage, so the drain is happening in the background.")
+        if bg_cpu:
+            body.append("Most active in background: " + ", ".join(f"{c} ({p:.0f}% core)" for p, c in bg_cpu))
+        else:
+            body.append("Next best step: check third-party bar plugins, browser background tabs, or run the AI battery skill for deep C-state/wakeup profiling.")
+        actions.append(("visuals_plugins", "Test third-party bar plugins one at a time"))
+        actions.append(("bright_curve", "Find your screen's sweet-spot brightness (~5 min)"))
+    else:
+        headline = f"Open windows add virtually zero extra drain ({delta:+.2f} W)"
+        body.append("")
+        body.append(f"Both visible ({vis_w:.2f} W) and empty ({emp_w:.2f} W) look calm and efficient — nothing to chase here.")
+        actions.append(("bright_curve", "Find your screen's sweet-spot brightness (~5 min)"))
+
+    actions.append(("back", "← Back"))
+    return {"headline": headline, "body": body, "actions": actions}
 
 
 def _flow_optimize_further(status: dict, plain: bool) -> None:
@@ -800,13 +868,37 @@ def _flow_optimize_further(status: dict, plain: bool) -> None:
             _clear_screen(plain)
             _render_card(
                 "Window vs. Idle Check",
-                ["Briefly switches to an empty workspace and back (~3.5 min) to see if visible apps are driving your drain."],
+                [
+                    "Briefly switches to an empty workspace and back (~3.5 min) to separate open-window drain from background activity.",
+                    "Your screen stays awake automatically and returns here when done.",
+                ],
                 plain=plain,
             )
             if confirm("Start check now?", plain=plain):
                 out_dir = Path.home() / ".local/state/battery-audit/wizard-phases"
-                run_tool("audit-phases.py", ["--out", str(out_dir), "--active-secs", "45", "--empty-secs", "45", "--restored-secs", "45", "--settle-secs", "25"])
-                pause(plain)
+                rc = run_tool("audit-phases.py", ["--out", str(out_dir), "--active-secs", "45", "--empty-secs", "45", "--restored-secs", "45", "--settle-secs", "25"])
+                phases_file = out_dir / "phases.json"
+                if rc == 0 and phases_file.is_file():
+                    try:
+                        records = json.loads(phases_file.read_text())
+                    except (OSError, json.JSONDecodeError):
+                        records = []
+                    summary = summarize_phases_for_human(records)
+                    _clear_screen(plain)
+                    _render_card(summary["headline"], summary["body"], plain=plain)
+                    nxt = choose_one("What would you like to do next?", summary["actions"], plain=plain)
+                    if nxt == "visuals":
+                        _run_visuals_flow(plain, on_battery)
+                    elif nxt == "visuals_plugins":
+                        _run_visuals_flow(plain, on_battery, preset_mode="plugins")
+                    elif nxt == "bright_curve":
+                        _run_display_flow(
+                            [],
+                            "Your screen will step through 5 brightness levels (~5 min hands-off) to find the efficiency sweet spot.",
+                            plain,
+                        )
+                else:
+                    pause(plain)
 
 
 def _flow_manage(doc: dict, plain: bool) -> bool:

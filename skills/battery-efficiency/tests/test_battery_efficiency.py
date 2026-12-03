@@ -683,6 +683,30 @@ class DoctorAndTuneTests(unittest.TestCase):
         })
         self.assertIn("active-motion savings, not static idle", vis_human)
 
+        # Window vs. Idle check translates raw phases into plain-English verdicts + next actions
+        calm_res = wizard.summarize_phases_for_human([
+            {"phase": "current windows", "watts_median": 4.61, "cpu": [[2.0, "1", "foot"]]},
+            {"phase": "empty workspace", "watts_median": 4.56, "cpu": [[1.0, "2", "quickshell"]]},
+            {"phase": "restored windows", "watts_median": 4.56, "cpu": [[2.0, "1", "foot"]]},
+        ])
+        self.assertIn("virtually zero", calm_res["headline"])
+
+        noisy_win = wizard.summarize_phases_for_human([
+            {"phase": "current windows", "watts_median": 7.5, "cpu": [[35.0, "1", "foot"], [18.0, "2", "Hyprland"]]},
+            {"phase": "empty workspace", "watts_median": 4.8, "cpu": [[1.0, "1", "foot"], [2.0, "2", "Hyprland"]]},
+            {"phase": "restored windows", "watts_median": 7.4, "cpu": [[34.0, "1", "foot"]]},
+        ])
+        self.assertIn("open windows add", noisy_win["headline"])
+        self.assertEqual(noisy_win["actions"][0][0], "visuals")
+
+        bg_drain = wizard.summarize_phases_for_human([
+            {"phase": "current windows", "watts_median": 8.4, "cpu": [[15.0, "1", "msedge"]]},
+            {"phase": "empty workspace", "watts_median": 8.2, "cpu": [[14.0, "1", "msedge"]]},
+            {"phase": "restored windows", "watts_median": 8.3, "cpu": [[15.0, "1", "msedge"]]},
+        ])
+        self.assertIn("Background activity", bg_drain["headline"])
+        self.assertEqual(bg_drain["actions"][0][0], "visuals_plugins")
+
 
 if __name__ == "__main__":
     unittest.main()

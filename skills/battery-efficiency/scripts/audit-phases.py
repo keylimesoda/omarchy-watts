@@ -98,6 +98,12 @@ def main() -> None:
     bats = discover_system_batteries()
     hz = os.sysconf("SC_CLK_TCK")
     records: list[dict] = []
+    stay_awake_activated = False
+    if not args.quiet:
+        state_file = Path.home() / ".local/state/omarchy/indicators/stay-awake"
+        if shutil.which("omarchy-toggle-idle") and not state_file.exists():
+            res = subprocess.run(["omarchy-toggle-idle", "stay-awake"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stay_awake_activated = res.returncode == 0
 
     def measure(phase: str, seconds: int) -> None:
         if seconds <= 0:
@@ -154,26 +160,30 @@ def main() -> None:
             flush=True,
         )
 
-    for repeat in range(args.repeats):
-        measure("current windows", args.active_secs)
-    
-        old_ws = None if args.no_switch else active_workspace()
-        if not args.no_switch and old_ws is not None:
-            try:
-                ws_list = json.loads(hypr("workspaces", "-j"))
-                ids = [int(w["id"]) for w in ws_list if "id" in w]
-            except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
-                ids = [old_ws]
-            target = max([10, *ids]) + 1
-            try:
-                switch_workspace(target)
-                if active_workspace() != target:
-                    raise RuntimeError(f"Failed to switch to empty workspace {target}")
-                measure("empty workspace", args.empty_secs)
-            finally:
-                if active_workspace() == target:
-                    switch_workspace(old_ws)
-            measure("restored windows", args.restored_secs)
+    try:
+        for repeat in range(args.repeats):
+            measure("current windows", args.active_secs)
+
+            old_ws = None if args.no_switch else active_workspace()
+            if not args.no_switch and old_ws is not None:
+                try:
+                    ws_list = json.loads(hypr("workspaces", "-j"))
+                    ids = [int(w["id"]) for w in ws_list if "id" in w]
+                except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
+                    ids = [old_ws]
+                target = max([10, *ids]) + 1
+                try:
+                    switch_workspace(target)
+                    if active_workspace() != target:
+                        raise RuntimeError(f"Failed to switch to empty workspace {target}")
+                    measure("empty workspace", args.empty_secs)
+                finally:
+                    if active_workspace() == target:
+                        switch_workspace(old_ws)
+                measure("restored windows", args.restored_secs)
+    finally:
+        if stay_awake_activated and shutil.which("omarchy-toggle-idle"):
+            subprocess.run(["omarchy-toggle-idle", "allow-idle"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     print(f"Saved phase results to {out / 'phases.json'}", flush=True)
 
