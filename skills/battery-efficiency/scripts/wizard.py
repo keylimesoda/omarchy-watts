@@ -44,7 +44,7 @@ def choose_one(prompt: str, options: list[tuple[str, str]], *, plain: bool = Fal
     """Prompt user to pick one (key, label) option; returns key or None on cancel."""
     if _has_gum(plain):
         labels = [label for _, label in options]
-        res = subprocess.run(["gum", "choose", "--header", prompt, *labels], text=True, capture_output=True)
+        res = subprocess.run(["gum", "choose", "--header", prompt, *labels], text=True, stdout=subprocess.PIPE)
         if res.returncode != 0:
             return None
         picked = res.stdout.strip()
@@ -81,7 +81,7 @@ def choose_many(prompt: str, options: list[tuple[str, str]], *, plain: bool = Fa
         res = subprocess.run(
             ["gum", "choose", "--no-limit", "--header", prompt, *labels],
             text=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
         )
         if res.returncode != 0:
             return []
