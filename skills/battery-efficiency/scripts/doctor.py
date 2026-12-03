@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 from battery import hours_at_watts, total_full_wh
+from hardware_targets import estimate_component_target
 from platform_inventory import temporary_measurement_guard
 from snapshot import collect_snapshot
 
@@ -192,124 +193,9 @@ def _classify_process(comm: str) -> tuple[str, str, str] | None:
     return (raw, "app", "Unexpected background CPU activity — check if it needs to stay open on battery.")
 
 
-def _max_monitor_refresh_hz(pi: dict) -> float | None:
-    mon_cmd = pi.get("monitors")
-    stdout = mon_cmd.get("stdout", "") if isinstance(mon_cmd, dict) else ""
-    if not stdout.strip():
-        return None
-    try:
-        monitors = json.loads(stdout)
-    except json.JSONDecodeError:
-        return None
-    rates = [
-        float(m["refreshRate"])
-        for m in monitors
-        if isinstance(m, dict) and isinstance(m.get("refreshRate"), (int, float))
-    ]
-    return max(rates) if rates else None
-
-
 def estimate_idle_target(snap: dict) -> dict:
-    """Estimate a realistic, motivating idle wattage target zone for this laptop's hardware class."""
-    hw = snap.get("hardware") or {}
-    pi = snap.get("platform_inventory") or {}
-    disp = snap.get("display") or {}
-    sampling = snap.get("sampling") or {}
-    gpu_power = pi.get("gpu_power") or {}
-
-    cpu = str(hw.get("cpu") or "")
-    cpu_low = cpu.lower()
-    hybrid_gpu = bool(gpu_power.get("hybrid_gpu"))
-    panel_type = (disp.get("panel_classification") or {}).get("panel_type", "unknown")
-
-    is_workstation_cpu = bool(
-        re.search(r"\b(i[579]-\d{4,5}h[xk]?|ultra\s+x?[579]\s+\d{3}hx|ryzen\s+[579]\s+\d{4}hx)\b", cpu_low)
-    )
-    is_modern_ulp = bool(
-        "apple" in cpu_low
-        or "core(tm) ultra" in cpu_low
-        or "core ultra" in cpu_low
-        or "ryzen ai" in cpu_low
-        or re.search(r"\bultra\s+x?[579]\s+[123]\d{2}[uvh]?\b", cpu_low)
-    )
-    is_ultrabook_cpu = bool(
-        re.search(r"\b(i[357]-\d{4,5}[upg]\d?|ryzen\s+[357]\s+\d{4}[u])\b", cpu_low)
-        or "11th gen" in cpu_low
-        or "12th gen" in cpu_low
-        or "13th gen" in cpu_low
-    )
-
-    notes: list[str] = []
-    if hybrid_gpu or is_workstation_cpu:
-        hw_class = "performance-laptop"
-        class_label = "Dedicated-GPU laptop" if hybrid_gpu else "Performance laptop"
-        low_w, high_w = 4.5, 7.0
-        if hybrid_gpu:
-            notes.append("Assumes dedicated GPU stays asleep on battery")
-    elif is_modern_ulp:
-        hw_class = "modern-ultrabook"
-        class_label = "Modern ultra-efficient laptop"
-        low_w, high_w = 2.5, 4.0
-    elif is_ultrabook_cpu:
-        hw_class = "ultrabook"
-        class_label = "Ultrabook"
-        low_w, high_w = 3.0, 4.5
-    else:
-        hw_class = "standard-laptop"
-        class_label = "Linux laptop"
-        low_w, high_w = 3.5, 5.5
-
-    refresh_hz = _max_monitor_refresh_hz(pi)
-    if refresh_hz is not None and refresh_hz >= 110.0:
-        high_w = round(high_w + 0.5, 1)
-        notes.append(f"{int(round(refresh_hz))} Hz display adds ~0.5 W")
-    if panel_type == "oled":
-        notes.append("Dark themes help OLED hit the lower end of this range")
-
-    states = sampling.get("states") or []
-    on_battery = "Discharging" in states
-    watts = sampling.get("watts_median")
-
-    score_pct: int | None = None
-    tier: str | None = None
-    status_line = f"Target for your {class_label}: {low_w:.1f}–{high_w:.1f} W idle on battery"
-    gap_to_low: float | None = None
-    gap_to_high: float | None = None
-
-    if on_battery and isinstance(watts, (int, float)):
-        w = float(watts)
-        gap_to_low = round(max(0.0, w - low_w), 2)
-        gap_to_high = round(max(0.0, w - high_w), 2)
-        if w <= low_w:
-            score_pct = 100
-            tier = "target-crushed"
-            status_line = f"Hardware floor reached! ({w:.1f} W)"
-        elif w <= high_w:
-            span = max(0.1, high_w - low_w)
-            score_pct = min(99, max(85, round(85 + 14 * (high_w - w) / span)))
-            tier = "in-target"
-            status_line = f"In the zone ({gap_to_low:.1f} W from your {low_w:.1f} W floor)"
-        elif w <= high_w + 2.5:
-            score_pct = min(84, max(55, round(84 - 29 * (w - high_w) / 2.5)))
-            tier = "close"
-            status_line = f"{gap_to_high:.1f} W from the target zone"
-        else:
-            score_pct = max(10, round(54 - (w - (high_w + 2.5)) * 6))
-            tier = "high"
-            status_line = f"{gap_to_high:.1f} W above target — room to save!"
-
-    return {
-        "hardware_class": hw_class,
-        "class_label": class_label,
-        "target_low_w": low_w,
-        "target_high_w": high_w,
-        "score_pct": score_pct,
-        "tier": tier,
-        "gap_to_low_w": gap_to_low,
-        "gap_to_high_w": gap_to_high,
-        "status_line": status_line,
-        "notes": notes,
-    }
+    """Estimate a realistic, component-derived idle wattage target zone for this laptop."""
+    return estimate_component_target(snap)
 
 
 def analyze_background_drains(snap: dict) -> dict:

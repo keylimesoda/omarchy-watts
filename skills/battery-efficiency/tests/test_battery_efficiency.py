@@ -711,45 +711,71 @@ class DoctorAndTuneTests(unittest.TestCase):
     def test_hardware_idle_target_background_drains_and_builtin_idle_dim(self):
         import wizard
 
-        # 1. Modern Panther Lake / Core Ultra OLED (2.5-4.0W, +0.5W high ceiling for 120Hz)
+        # 1. Component-based catalog: Panther Lake 14" OLED 120 Hz (X1 Carbon Gen 14 class)
         ptl_snap = {
             "hardware": {"vendor": "LENOVO", "product": "ThinkPad X1 Carbon Gen 14", "cpu": "Intel(R) Core(TM) Ultra X7 358H"},
             "sampling": {"states": ["Discharging"], "watts_median": 3.2},
             "display": {"panel_classification": {"panel_type": "oled"}},
             "platform_inventory": {
                 "gpu_power": {"hybrid_gpu": False},
-                "monitors": {"stdout": json.dumps([{"name": "eDP-1", "refreshRate": 120.0}])},
+                "monitors": {
+                    "stdout": json.dumps([
+                        {"name": "eDP-1", "width": 2880, "height": 1800, "refreshRate": 120.0, "physicalWidth": 302, "physicalHeight": 189}
+                    ])
+                },
             },
         }
         tgt = doctor.estimate_idle_target(ptl_snap)
-        self.assertEqual(tgt["hardware_class"], "modern-ultrabook")
-        self.assertEqual(tgt["target_low_w"], 2.5)
-        self.assertEqual(tgt["target_high_w"], 4.5)  # 4.0 + 0.5 for 120 Hz
+        self.assertEqual(tgt["hardware_class"], "intel-panther-lake")
+        self.assertIn("Intel Panther Lake", tgt["class_label"])
+        self.assertIn('14" OLED 120 Hz', tgt["class_label"])
+        # Base 2.2-3.5 + 14" (+0.2/+0.3) + 120 Hz (+0.3/+0.6) = 2.7-4.4 W
+        self.assertEqual((tgt["target_low_w"], tgt["target_high_w"]), (2.7, 4.4))
         self.assertEqual(tgt["tier"], "in-target")
         self.assertGreaterEqual(tgt["score_pct"], 85)
 
-        # Prior-gen ThinkPad X1 Nano (11th Gen i5-1130G7) hitting hardware floor
+        # Prior-gen ThinkPad X1 Nano (11th Gen i5-1130G7, 13" IPS 60 Hz) hitting hardware floor
         nano_snap = {
             "hardware": {"vendor": "LENOVO", "product": "ThinkPad X1 Nano Gen 1", "cpu": "11th Gen Intel(R) Core(TM) i5-1130G7"},
-            "sampling": {"states": ["Discharging"], "watts_median": 2.9},
+            "sampling": {"states": ["Discharging"], "watts_median": 2.7},
             "display": {"panel_classification": {"panel_type": "ips"}},
-            "platform_inventory": {"gpu_power": {"hybrid_gpu": False}},
+            "platform_inventory": {
+                "gpu_power": {"hybrid_gpu": False},
+                "monitors": {
+                    "stdout": json.dumps([
+                        {"name": "eDP-1", "width": 2160, "height": 1350, "refreshRate": 60.0, "physicalWidth": 280, "physicalHeight": 170}
+                    ])
+                },
+            },
         }
         nano_tgt = doctor.estimate_idle_target(nano_snap)
-        self.assertEqual(nano_tgt["hardware_class"], "ultrabook")
+        self.assertEqual(nano_tgt["hardware_class"], "intel-11-13-u")
+        self.assertEqual(nano_tgt["class_label"], 'Intel 11th Gen U · 13" IPS 60 Hz')
+        self.assertEqual((nano_tgt["target_low_w"], nano_tgt["target_high_w"]), (2.8, 4.2))
         self.assertEqual(nano_tgt["tier"], "target-crushed")
         self.assertEqual(nano_tgt["score_pct"], 100)
 
-        # Dedicated-GPU laptop on AC power (no score yet, shows target range)
+        # Dedicated-GPU 16" 165 Hz workstation on AC power + external monitor modifier
         dgpu_snap = {
             "hardware": {"cpu": "AMD Ryzen 9 7945HX"},
             "sampling": {"states": ["Charging"], "watts_median": None},
-            "platform_inventory": {"gpu_power": {"hybrid_gpu": True}},
+            "platform_inventory": {
+                "gpu_power": {"hybrid_gpu": True},
+                "monitors": {
+                    "stdout": json.dumps([
+                        {"name": "eDP-1", "width": 2560, "height": 1600, "refreshRate": 165.0, "physicalWidth": 344, "physicalHeight": 215},
+                        {"name": "DP-1", "width": 2560, "height": 1440, "refreshRate": 60.0, "physicalWidth": 597, "physicalHeight": 336},
+                    ])
+                },
+            },
         }
         dgpu_tgt = doctor.estimate_idle_target(dgpu_snap)
-        self.assertEqual(dgpu_tgt["hardware_class"], "performance-laptop")
+        self.assertEqual(dgpu_tgt["hardware_class"], "amd-ryzen-hx")
+        self.assertIn("Hybrid GPU", dgpu_tgt["class_label"])
+        self.assertIn("+1 ext", dgpu_tgt["class_label"])
         self.assertIsNone(dgpu_tgt["score_pct"])
-        self.assertEqual((dgpu_tgt["target_low_w"], dgpu_tgt["target_high_w"]), (4.5, 7.0))
+        # 4.8-7.2 (HX) + 0.8-1.5 (dGPU) + 0.5-0.9 (16") + 0.3-0.6 (165Hz) + 0.8-1.5 (1 ext) = 7.2-11.7 W
+        self.assertEqual((dgpu_tgt["target_low_w"], dgpu_tgt["target_high_w"]), (7.2, 11.7))
 
         # 2. Background app aggregation, observer separation, and optional user services
         bg_snap = {
