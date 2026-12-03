@@ -19,7 +19,15 @@ import threading
 import time
 from pathlib import Path
 
-from battery import battery_metadata, battery_watts_sample, discover_system_batteries, hours_gained, total_full_wh
+from battery import (
+    battery_metadata,
+    battery_watts_sample,
+    check_background_quiet_preflight,
+    discover_system_batteries,
+    hours_gained,
+    sample_battery_window_guarded,
+    total_full_wh,
+)
 from platform_inventory import hyprland_set_option, hyprland_visual_options, temporary_measurement_guard
 
 
@@ -210,20 +218,24 @@ EFFECT_CATALOG = {
 }
 
 
-def _sample_window(bats: list[Path], settle_secs: int, sample_secs: int, interval: float = 2.0) -> dict:
-    if settle_secs > 0:
-        time.sleep(settle_secs)
-    samples: list[float] = []
-    deadline = time.monotonic() + sample_secs
-    while time.monotonic() < deadline:
-        st, w = battery_watts_sample(bats)
-        if st == "Discharging" and w is not None:
-            samples.append(w)
-        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
-    return {
-        "samples": len(samples),
-        "watts_median": round(statistics.median(samples), 2) if samples else None,
-    }
+def _sample_window(
+    bats: list[Path],
+    settle_secs: int,
+    sample_secs: int,
+    interval: float = 2.0,
+    *,
+    ignore_comms: tuple[str, ...] = (),
+    label: str = "",
+) -> dict:
+    return sample_battery_window_guarded(
+        bats,
+        settle_secs,
+        sample_secs,
+        interval=interval,
+        max_retries=1,
+        ignore_comms=ignore_comms,
+        label=label,
+    )
 
 
 def _hypr_set(option: str, value: bool | int | str) -> bool:
@@ -255,6 +267,10 @@ def summarize_visual_budget(trials: list[dict], full_wh: float | None = None) ->
             savings = None
             verdict = "inconclusive"
             hrs = None
+        elif t.get("quality_clean") is False:
+            savings = round(base - cand, 2)
+            hrs = hours_gained(full_wh, base, cand)
+            verdict = "inconclusive-noisy"
         else:
             savings = round(base - cand, 2)
             hrs = hours_gained(full_wh, base, cand)
@@ -331,7 +347,7 @@ def measure_effects(
     try:
         idx = 0
 
-        def run_group(group: list[tuple[str, dict]], mode_label: str) -> None:
+        def run_group(group: list[tuple[str, dict]], mode_label: str, *, ignore_comms: tuple[str, ...] = ()) -> None:
             nonlocal idx
             for name, spec in group:
                 idx += 1
@@ -339,21 +355,33 @@ def measure_effects(
                 orig_val = current.get(opt)
 
                 print(f"[{idx}/{len(active_effects)} · {name}] Measuring baseline ({opt}={orig_val})...", flush=True)
-                base_before = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
+                res_before = _sample_window(bats, settle_secs, sample_secs, ignore_comms=ignore_comms, label=f"{name}:baseline")
+                base_before = res_before["watts_median"]
+                res_cand: dict = {}
                 cand_w = None
                 try:
                     _hypr_set(opt, spec["test_value"])
                     print(f"[{idx}/{len(active_effects)} · {name}] Measuring candidate ({opt}={spec['test_value']})...", flush=True)
-                    cand_w = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
+                    res_cand = _sample_window(bats, settle_secs, sample_secs, ignore_comms=ignore_comms, label=f"{name}:test")
+                    cand_w = res_cand["watts_median"]
                 finally:
                     _hypr_set(opt, orig_val)
                 print(f"[{idx}/{len(active_effects)} · {name}] Restored {opt}={orig_val}. Verifying baseline...", flush=True)
-                base_after = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
+                res_after = _sample_window(bats, settle_secs, sample_secs, ignore_comms=ignore_comms, label=f"{name}:verify")
+                base_after = res_after["watts_median"]
                 base_avg = (
                     round((base_before + base_after) / 2.0, 2)
                     if (base_before is not None and base_after is not None)
                     else base_before
                 )
+                drift = round(abs(base_after - base_before), 2) if (base_before is not None and base_after is not None) else 0.0
+                reasons: list[str] = []
+                for ph_name, ph_res in (("baseline", res_before), ("candidate", res_cand), ("verify", res_after)):
+                    q = ph_res.get("quality") or {}
+                    if not q.get("clean", True):
+                        reasons.append(f"{ph_name}: {'; '.join(q.get('reasons') or ['noisy'])}")
+                if drift >= 0.4:
+                    reasons.append(f"Baseline drifted {drift:.2f} W between start and end")
                 trials.append(
                     {
                         "name": name,
@@ -366,14 +394,18 @@ def measure_effects(
                         "baseline_after_w": base_after,
                         "baseline_w": base_avg,
                         "candidate_w": cand_w,
+                        "baseline_drift_w": drift,
+                        "quality_clean": len(reasons) == 0,
+                        "noise_reasons": reasons,
                     }
                 )
 
+        check_background_quiet_preflight()
         if motion_effects:
             if use_stimulus:
                 with CompositorMotionStimulus() as stim:
                     stimulus_desc = stim.description if stim.active else "static"
-                    run_group(motion_effects, stimulus_desc)
+                    run_group(motion_effects, stimulus_desc, ignore_comms=("foot", "hyprland"))
             else:
                 run_group(motion_effects, "static")
 
@@ -402,24 +434,35 @@ def measure_plugins(settle_secs: int = 25, sample_secs: int = 45) -> list[dict]:
         f"  Tip: Leave desktop quiet; each plugin is disabled briefly and re-enabled automatically.",
         flush=True,
     )
+    check_background_quiet_preflight()
     trials: list[dict] = []
     for idx, plug in enumerate(plugins, 1):
         pid = plug["id"]
         print(f"[Plugin {idx}/{len(plugins)} · {pid}] Measuring baseline (enabled)...", flush=True)
-        base_w = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
+        res_base = _sample_window(bats, settle_secs, sample_secs, label=f"{pid}:enabled")
+        base_w = res_base["watts_median"]
+        res_cand: dict = {}
         cand_w = None
         try:
             subprocess.run(["omarchy", "plugin", "disable", pid], check=False, stdout=subprocess.DEVNULL)
             print(f"[Plugin {idx}/{len(plugins)} · {pid}] Measuring disabled...", flush=True)
-            cand_w = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
+            res_cand = _sample_window(bats, settle_secs, sample_secs, label=f"{pid}:disabled")
+            cand_w = res_cand["watts_median"]
         finally:
             subprocess.run(["omarchy", "plugin", "enable", pid], check=False, stdout=subprocess.DEVNULL)
+        reasons: list[str] = []
+        for ph_name, ph_res in (("enabled", res_base), ("disabled", res_cand)):
+            q = ph_res.get("quality") or {}
+            if not q.get("clean", True):
+                reasons.append(f"{ph_name}: {'; '.join(q.get('reasons') or ['noisy'])}")
         trials.append(
             {
                 "name": f"plugin:{pid}",
                 "description": f"Disable Omarchy plugin '{pid}'",
                 "baseline_w": base_w,
                 "candidate_w": cand_w,
+                "quality_clean": len(reasons) == 0,
+                "noise_reasons": reasons,
             }
         )
     return trials

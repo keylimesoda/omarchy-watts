@@ -11,6 +11,9 @@ Handles:
 
 from __future__ import annotations
 
+import os
+import statistics
+import time
 from pathlib import Path
 
 
@@ -206,3 +209,219 @@ def hours_gained(full_wh: float | None, before_w: float | None, after_w: float |
     if h_before is None or h_after is None:
         return None
     return round(h_after - h_before, 2)
+
+
+# ---------------------------------------------------------------------------
+# Measurement hygiene & noise rejection (zero-dependency /proc CPU + IQR check)
+# ---------------------------------------------------------------------------
+
+_IGNORE_CPU_PREFIXES = (
+    "python",
+    "kworker",
+    "ksoftirqd",
+    "rcu_",
+    "migration",
+    "irq/",
+    "kswapd",
+    "jbd2",
+    "watchdog",
+    "cpuhp",
+)
+
+
+def proc_cpu_snapshot() -> dict[str, tuple[str, int]]:
+    """Snapshot per-PID (comm, utime+stime ticks) from /proc without spawning subprocesses."""
+    out: dict[str, tuple[str, int]] = {}
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return out
+    for pid_dir in proc_root.iterdir():
+        if not pid_dir.name.isdigit():
+            continue
+        try:
+            raw = (pid_dir / "stat").read_text()
+            lpar = raw.find("(")
+            rpar = raw.rfind(")")
+            if lpar < 0 or rpar <= lpar:
+                continue
+            comm = raw[lpar + 1 : rpar]
+            rest = raw[rpar + 2 :].split()
+            ticks = int(rest[11]) + int(rest[12])
+            out[pid_dir.name] = (comm, ticks)
+        except (OSError, ValueError, IndexError):
+            continue
+    return out
+
+
+def compute_cpu_activity(
+    snap_a: dict[str, tuple[str, int]],
+    snap_b: dict[str, tuple[str, int]],
+    dt: float,
+    *,
+    hz: int | None = None,
+    ignore_comms: tuple[str, ...] = (),
+) -> dict:
+    """Compute aggregated user-process CPU % of one core between two /proc snapshots."""
+    clk = hz if hz is not None else os.sysconf("SC_CLK_TCK")
+    elapsed = max(float(dt), 0.001)
+    ignore_low = tuple(c.lower() for c in ignore_comms)
+
+    by_comm: dict[str, float] = {}
+    for pid, (comm, ticks_b) in snap_b.items():
+        if pid not in snap_a:
+            continue
+        delta = ticks_b - snap_a[pid][1]
+        if delta <= 0:
+            continue
+        low = comm.lower()
+        if any(low.startswith(p) for p in _IGNORE_CPU_PREFIXES):
+            continue
+        if any(low == ig or low.startswith(ig) for ig in ignore_low):
+            continue
+        pct = 100.0 * delta / clk / elapsed
+        by_comm[comm] = by_comm.get(comm, 0.0) + pct
+
+    total_pct = round(sum(by_comm.values()), 1)
+    top_culprits = [
+        {"comm": comm, "cpu_pct": round(pct, 1)}
+        for comm, pct in sorted(by_comm.items(), key=lambda kv: kv[1], reverse=True)
+        if pct >= 5.0
+    ][:3]
+    return {"total_cpu_pct": total_pct, "top_culprits": top_culprits}
+
+
+def assess_window_quality(
+    samples: list[float],
+    cpu_info: dict | None = None,
+    *,
+    max_total_cpu_pct: float = 18.0,
+    max_single_cpu_pct: float = 12.0,
+    max_iqr_w: float = 1.2,
+) -> dict:
+    """Assess whether a wattage measurement window is clean or tainted by background noise."""
+    reasons: list[str] = []
+    cpu_info = cpu_info or {}
+    total_cpu = float(cpu_info.get("total_cpu_pct") or 0.0)
+    culprits = list(cpu_info.get("top_culprits") or [])
+
+    single_peak = max((float(c.get("cpu_pct") or 0.0) for c in culprits), default=0.0)
+    if total_cpu >= max_total_cpu_pct or single_peak >= max_single_cpu_pct:
+        who = ", ".join(f"{c['comm']} {c['cpu_pct']:.0f}%" for c in culprits[:2])
+        detail = f" ({who})" if who else ""
+        reasons.append(f"Background CPU activity {total_cpu:.0f}% of a core{detail}")
+
+    iqr_w = 0.0
+    if len(samples) >= 5:
+        qs = statistics.quantiles(samples, n=4)
+        iqr_w = round(qs[2] - qs[0], 2)
+        if iqr_w >= max_iqr_w:
+            reasons.append(f"Unstable wattage readings (IQR {iqr_w:.2f} W)")
+
+    return {
+        "clean": len(reasons) == 0,
+        "reasons": reasons,
+        "total_cpu_pct": round(total_cpu, 1),
+        "top_culprits": culprits,
+        "iqr_w": iqr_w,
+    }
+
+
+def check_background_quiet_preflight(
+    seconds: float = 3.0,
+    *,
+    ignore_comms: tuple[str, ...] = (),
+    verbose: bool = True,
+) -> dict:
+    """Quick pre-sweep noise check so users get warned if an app is actively spiking CPU."""
+    snap_a = proc_cpu_snapshot()
+    t0 = time.monotonic()
+    time.sleep(max(0.5, seconds))
+    dt = time.monotonic() - t0
+    snap_b = proc_cpu_snapshot()
+    cpu_info = compute_cpu_activity(snap_a, snap_b, dt, ignore_comms=ignore_comms)
+    quality = assess_window_quality([], cpu_info)
+    if verbose and not quality["clean"]:
+        who = ", ".join(f"{c['comm']} (~{c['cpu_pct']:.0f}%)" for c in quality["top_culprits"][:2])
+        detail = who or f"{quality['total_cpu_pct']:.0f}% core"
+        print(
+            f"  Heads up: background CPU is busy right now ({detail}).\n"
+            f"  Results will be cleaner if you pause busy tabs/apps (noisy steps will auto-retry once).",
+            flush=True,
+        )
+    return quality
+
+
+def sample_battery_window_guarded(
+    bats: list[Path],
+    settle_secs: int,
+    sample_secs: int,
+    *,
+    interval: float = 2.0,
+    max_retries: int = 1,
+    retry_cooldown_secs: int = 10,
+    ignore_comms: tuple[str, ...] = (),
+    label: str = "",
+    verbose: bool = True,
+) -> dict:
+    """Settle and sample battery watts while checking /proc CPU and watt stability.
+
+    If a transient background spike taints a window, waits briefly and retries once,
+    keeping whichever attempt was cleaner and tagging `quality.clean` honestly.
+    """
+    best: dict | None = None
+    retried = False
+
+    for attempt in range(max(1, max_retries + 1)):
+        wait_secs = settle_secs if attempt == 0 else retry_cooldown_secs
+        if wait_secs > 0:
+            time.sleep(wait_secs)
+
+        snap_a = proc_cpu_snapshot()
+        t0 = time.monotonic()
+        samples: list[float] = []
+        deadline = t0 + max(1, sample_secs)
+        while time.monotonic() < deadline:
+            st, w = battery_watts_sample(bats)
+            if st == "Discharging" and w is not None:
+                samples.append(w)
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+        dt = time.monotonic() - t0
+        snap_b = proc_cpu_snapshot()
+
+        cpu_info = compute_cpu_activity(snap_a, snap_b, dt, ignore_comms=ignore_comms)
+        quality = assess_window_quality(samples, cpu_info)
+        res = {
+            "samples": len(samples),
+            "watts_median": round(statistics.median(samples), 2) if samples else None,
+            "watts_min": round(min(samples), 2) if samples else None,
+            "watts_max": round(max(samples), 2) if samples else None,
+            "quality": quality,
+            "retried": retried,
+        }
+
+        if best is None:
+            best = res
+        elif res["quality"]["clean"] and not best["quality"]["clean"]:
+            best = res
+        elif (
+            res["quality"]["clean"] == best["quality"]["clean"]
+            and res["quality"]["total_cpu_pct"] < best["quality"]["total_cpu_pct"]
+        ):
+            best = res
+
+        if res["quality"]["clean"]:
+            return res
+
+        if attempt < max_retries:
+            retried = True
+            if verbose:
+                reason = "; ".join(quality["reasons"])
+                tag = f" during '{label}'" if label else ""
+                print(
+                    f"  ↳ Noise detected{tag} ({reason}) — waiting {retry_cooldown_secs}s to re-measure cleanly...",
+                    flush=True,
+                )
+
+    assert best is not None
+    best["retried"] = retried
+    return best

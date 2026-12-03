@@ -872,6 +872,65 @@ class DoctorAndTuneTests(unittest.TestCase):
             (fake_home / ".agents/skills/battery-efficiency/SKILL.md").write_text("# skill\n")
             self.assertTrue(wizard.is_ai_skill_installed(fake_home))
 
+        # 6. Measurement hygiene rejects CPU spikes, unstable watts, and refuses tainted winners
+        from battery import assess_window_quality, compute_cpu_activity
+
+        snap_a = {"100": ("msedge", 100), "101": ("foot", 50), "102": ("python3", 10)}
+        snap_b = {"100": ("msedge", 350), "101": ("foot", 200), "102": ("python3", 500)}
+        # Over 10s at hz=100: msedge = 25% core, foot = 15% core (ignored during motion), python3 ignored
+        cpu_act = compute_cpu_activity(snap_a, snap_b, dt=10.0, hz=100, ignore_comms=("foot",))
+        self.assertAlmostEqual(cpu_act["total_cpu_pct"], 25.0, places=1)
+        self.assertEqual(cpu_act["top_culprits"][0]["comm"], "msedge")
+
+        q_noisy = assess_window_quality([5.0, 5.1, 5.0, 5.2, 5.1], cpu_act)
+        self.assertFalse(q_noisy["clean"])
+        self.assertTrue(any("msedge" in r for r in q_noisy["reasons"]))
+
+        q_unstable = assess_window_quality([4.0, 4.1, 7.5, 4.2, 7.8, 4.0], {"total_cpu_pct": 2.0, "top_culprits": []})
+        self.assertFalse(q_unstable["clean"])
+        self.assertTrue(any("IQR" in r for r in q_unstable["reasons"]))
+
+        q_clean = assess_window_quality([4.5, 4.6, 4.5, 4.6, 4.55], {"total_cpu_pct": 3.0, "top_culprits": []})
+        self.assertTrue(q_clean["clean"])
+
+        # Visuals & themes refuse to recommend cutting/switching on noisy trials
+        noisy_scorecard = audit_visuals.summarize_visual_budget(
+            [{"name": "blur", "baseline_w": 7.0, "candidate_w": 5.5, "quality_clean": False}],
+            full_wh=50.0,
+        )
+        self.assertEqual(noisy_scorecard[0]["verdict"], "inconclusive-noisy")
+        self.assertEqual(wizard.build_visuals_post_actions({"scorecard": noisy_scorecard, "trials": []}), [])
+
+        noisy_theme_actions = wizard.build_theme_post_actions(
+            {
+                "discovered": {"active_theme": "light"},
+                "recommendations": {"panel": {"panel_type": "oled"}},
+                "live_measurement": {
+                    "theme_a": "light",
+                    "theme_b": "dark",
+                    "delta_b_minus_a_w": -1.2,
+                    "estimated_hours_change": 2.0,
+                    "confidence": "low",
+                },
+            },
+            on_battery=True,
+        )
+        self.assertEqual(len(noisy_theme_actions), 1)
+        self.assertEqual(noisy_theme_actions[0][0], "keep")
+
+        # Display curve refuses to recommend a brightness knee if a knee step was noisy
+        tainted_curve = audit_display.summarize_brightness_curve(
+            [
+                {"pct": 35, "watts_median": 4.5, "quality": {"clean": True, "reasons": []}},
+                {"pct": 60, "watts_median": 4.9, "quality": {"clean": True, "reasons": []}},
+                {"pct": 85, "watts_median": 8.0, "quality": {"clean": False, "reasons": ["Background CPU"]}},
+            ],
+            full_wh=50.0,
+        )
+        self.assertTrue(tainted_curve["low_confidence"])
+        self.assertIsNone(tainted_curve["recommended_pct"])
+        self.assertEqual(tainted_curve["noisy_steps"], [85])
+
 
 if __name__ == "__main__":
     unittest.main()

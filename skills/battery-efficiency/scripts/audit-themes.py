@@ -21,7 +21,15 @@ import time
 import tomllib
 from pathlib import Path
 
-from battery import battery_metadata, battery_watts_sample, discover_system_batteries, hours_gained, total_full_wh
+from battery import (
+    battery_metadata,
+    battery_watts_sample,
+    check_background_quiet_preflight,
+    discover_system_batteries,
+    hours_gained,
+    sample_battery_window_guarded,
+    total_full_wh,
+)
 from platform_inventory import classify_panel, temporary_measurement_guard
 
 
@@ -318,6 +326,7 @@ def measure_live_themes(
         f"  Tip: Keep brightness and visible windows unchanged. Ctrl+C safely restores '{restore_target}'.",
         flush=True,
     )
+    check_background_quiet_preflight()
     prev_sigterm = signal.signal(signal.SIGTERM, handle_sig)
     results: list[dict] = []
     with temporary_measurement_guard():
@@ -327,24 +336,27 @@ def measure_live_themes(
                 if not _set_omarchy_theme(theme_name):
                     raise RuntimeError(f"Failed to switch Omarchy theme to '{theme_name}'.")
                 print(f"[Step {idx}/3 · {label}] Switched to '{theme_name}'. Settling {settle_secs}s...", flush=True)
-                time.sleep(settle_secs)
-                samples: list[float] = []
-                deadline = time.monotonic() + sample_secs
-                while time.monotonic() < deadline:
-                    s, w = battery_watts_sample(bats)
-                    if s == "Discharging" and w is not None:
-                        samples.append(w)
-                    time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
-                med = round(statistics.median(samples), 2) if samples else None
+                stats = sample_battery_window_guarded(
+                    bats,
+                    settle_secs,
+                    sample_secs,
+                    interval=interval,
+                    max_retries=1,
+                    label=f"{label}:{theme_name}",
+                )
+                med = stats["watts_median"]
                 results.append(
                     {
                         "phase": label,
                         "theme": theme_name,
-                        "samples": len(samples),
+                        "samples": stats["samples"],
                         "watts_median": med,
+                        "quality": stats["quality"],
+                        "retried": stats["retried"],
                     }
                 )
-                print(f"[Step {idx}/3 · {label}] '{theme_name}': median={med} W ({len(samples)} samples)", flush=True)
+                tag = " [noisy]" if not stats["quality"]["clean"] else ""
+                print(f"[Step {idx}/3 · {label}] '{theme_name}': median={med} W ({stats['samples']} samples){tag}", flush=True)
         finally:
             signal.signal(signal.SIGTERM, prev_sigterm)
             if restore_target:
@@ -356,6 +368,9 @@ def measure_live_themes(
     w_a = round((w_a1 + w_a2) / 2.0, 2) if (w_a1 is not None and w_a2 is not None) else w_a1
     delta_w = round(w_b - w_a, 2) if (w_a is not None and w_b is not None) else None
     hrs_delta = hours_gained(full_wh, w_a, w_b) if (w_a is not None and w_b is not None) else None
+    drift_w = round(abs(w_a2 - w_a1), 2) if (w_a1 is not None and w_a2 is not None) else None
+    noisy_phases = [r["phase"] for r in results if not (r.get("quality") or {}).get("clean", True)]
+    low_confidence = bool(noisy_phases) or (drift_w is not None and drift_w >= 0.4)
     return {
         "restored_theme": restore_target,
         "interrupted": interrupted,
@@ -364,6 +379,9 @@ def measure_live_themes(
         "theme_b": theme_b,
         "theme_a_avg_w": w_a,
         "theme_b_w": w_b,
+        "baseline_drift_w": drift_w,
+        "noisy_phases": noisy_phases,
+        "confidence": "low" if low_confidence else "high",
         "delta_b_minus_a_w": delta_w,
         "estimated_hours_change": hrs_delta,
         "caveat": "Keep brightness, wallpaper, and visible windows identical; small deltas (<0.15 W) may be EC noise.",
@@ -418,6 +436,10 @@ def format_human(report: dict) -> str:
             f"Live A/B Result: '{lm['theme_a']}' = {lm['theme_a_avg_w']} W  vs.  '{lm['theme_b']}' = {lm['theme_b_w']} W  "
             f"(delta: {lm['delta_b_minus_a_w']} W, est. hours change: {lm['estimated_hours_change']} h)"
         )
+        if lm.get("confidence") == "low":
+            lines.append(
+                f"Warning: Low confidence (background noise or baseline drift {lm.get('baseline_drift_w')} W) — re-run on a quieter desktop before deciding."
+            )
         lines.append(f"Restored original theme: {lm['restored_theme']}")
     elif top and active and top[0]["name"] != active["name"] and panel["panel_type"] != "ips" and os.environ.get("OMARCHY_WATTS_WIZARD") != "1":
         best_name = top[0]["name"]

@@ -715,7 +715,17 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
             est_impact="0.2–1.5 W",
         )
 
-    # 16. Hardware-class idle target & deep audit escalation
+    # 16. Measurement noise assessment & hardware-class idle target
+    all_active = [*(bg_drains.get("busy_apps") or []), *(bg_drains.get("observer_apps") or [])]
+    all_active.sort(key=lambda x: x["cpu_pct"], reverse=True)
+    total_active_cpu = round(sum(float(a["cpu_pct"]) for a in all_active), 1)
+    peak_app_cpu = max((float(a["cpu_pct"]) for a in all_active), default=0.0)
+    measurement_noise = {
+        "clean": not (total_active_cpu >= 20.0 or peak_app_cpu >= 12.0),
+        "total_cpu_pct": total_active_cpu,
+        "culprits": [{"name": a["name"], "cpu_pct": a["cpu_pct"]} for a in all_active[:2]],
+    }
+
     idle_target = estimate_idle_target(snap)
     audit_threshold = round(idle_target["target_high_w"] + 2.5, 1)
     if on_battery and watts is not None and watts >= audit_threshold:
@@ -759,6 +769,7 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
             "est_hours": hours_at_watts(full_wh, watts),
             "idle_target": idle_target,
             "background_drains": bg_drains,
+            "measurement_noise": measurement_noise,
             "counts": {
                 sev: sum(1 for f in findings if f["severity"] == sev)
                 for sev in ("QUICK_WIN", "ADVISORY", "NEEDS_AUDIT", "PASS")

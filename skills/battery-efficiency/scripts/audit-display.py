@@ -21,10 +21,12 @@ from pathlib import Path
 from battery import (
     battery_metadata,
     battery_watts_sample,
+    check_background_quiet_preflight,
     discover_system_batteries,
     hours_at_watts,
     hours_gained,
     read_int,
+    sample_battery_window_guarded,
     total_full_wh,
 )
 from platform_inventory import als_sensors, read_omarchy_watts_settings, temporary_measurement_guard
@@ -90,22 +92,22 @@ def _set_brightness(device: str, raw_value: int) -> None:
     )
 
 
-def _sample_window(bats: list[Path], settle_secs: int, sample_secs: int, interval: float = 2.0) -> dict:
-    if settle_secs > 0:
-        time.sleep(settle_secs)
-    samples: list[float] = []
-    deadline = time.monotonic() + sample_secs
-    while time.monotonic() < deadline:
-        st, w = battery_watts_sample(bats)
-        if st == "Discharging" and w is not None:
-            samples.append(w)
-        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
-    return {
-        "samples": len(samples),
-        "watts_median": round(statistics.median(samples), 2) if samples else None,
-        "watts_min": round(min(samples), 2) if samples else None,
-        "watts_max": round(max(samples), 2) if samples else None,
-    }
+def _sample_window(
+    bats: list[Path],
+    settle_secs: int,
+    sample_secs: int,
+    interval: float = 2.0,
+    *,
+    label: str = "",
+) -> dict:
+    return sample_battery_window_guarded(
+        bats,
+        settle_secs,
+        sample_secs,
+        interval=interval,
+        max_retries=1,
+        label=label,
+    )
 
 
 def summarize_brightness_curve(points: list[dict], full_wh: float | None = None) -> dict:
@@ -132,6 +134,8 @@ def summarize_brightness_curve(points: list[dict], full_wh: float | None = None)
             "delta_vs_min_w": round(w - base_w, 2),
             "est_hours": hours_at_watts(full_wh, w),
             "w_per_10pct_from_prev": None,
+            "noisy": bool(isinstance(pt.get("quality"), dict) and not pt["quality"].get("clean", True)),
+            "noise_reasons": (pt.get("quality") or {}).get("reasons", []) if isinstance(pt.get("quality"), dict) else [],
         }
         if idx > 0:
             prev = valid[idx - 1]
@@ -155,16 +159,27 @@ def summarize_brightness_curve(points: list[dict], full_wh: float | None = None)
     positive_slopes = [s for s in slopes if s["w_per_10pct"] > 0]
     knee = max(positive_slopes, key=lambda s: s["w_per_10pct"]) if positive_slopes else None
     non_monotonic = any(s["delta_watts"] < -0.25 for s in slopes)
-    recommended_pct = int(knee["from_pct"]) if (knee and knee["delta_watts"] >= 0.25) else None
+    noisy_steps = [int(p["pct"]) for p in enriched if p.get("noisy")]
+    knee_tainted = bool(
+        knee and (int(knee["from_pct"]) in noisy_steps or int(knee["to_pct"]) in noisy_steps)
+    )
+    low_confidence = bool(noisy_steps) or non_monotonic
+    recommended_pct = int(knee["from_pct"]) if (knee and knee["delta_watts"] >= 0.25 and not knee_tainted) else None
 
     rec = None
     if knee and knee["delta_watts"] >= 0.25:
-        hrs = f" (+{knee['hours_gained_lowering']} h)" if knee.get("hours_gained_lowering") is not None else ""
-        rec = (
-            f"Steepest brightness cost is between {int(knee['from_pct'])}% and {int(knee['to_pct'])}% "
-            f"(+{knee['delta_watts']} W, ~{knee['w_per_10pct']} W per 10%). Keeping battery brightness "
-            f"at or below {int(knee['from_pct'])}% avoids that knee{hrs}."
-        )
+        if knee_tainted:
+            rec = (
+                f"Background activity tainted the step near {int(knee['from_pct'])}%–{int(knee['to_pct'])}% "
+                f"— re-run on a quieter desktop before relying on that brightness knee."
+            )
+        else:
+            hrs = f" (+{knee['hours_gained_lowering']} h)" if knee.get("hours_gained_lowering") is not None else ""
+            rec = (
+                f"Steepest brightness cost is between {int(knee['from_pct'])}% and {int(knee['to_pct'])}% "
+                f"(+{knee['delta_watts']} W, ~{knee['w_per_10pct']} W per 10%). Keeping battery brightness "
+                f"at or below {int(knee['from_pct'])}% avoids that knee{hrs}."
+            )
     elif len(valid) >= 2:
         rec = (
             f"Total measured brightness swing from {int(valid[0]['pct'])}% to {int(valid[-1]['pct'])}% "
@@ -178,6 +193,8 @@ def summarize_brightness_curve(points: list[dict], full_wh: float | None = None)
         "knee": knee,
         "recommended_pct": recommended_pct,
         "non_monotonic": non_monotonic,
+        "noisy_steps": noisy_steps,
+        "low_confidence": low_confidence,
         "recommendation": rec,
     }
 
@@ -209,6 +226,7 @@ def run_brightness_sweep(
         f"  Tip: Leave the laptop untouched on a steady screen. Press Ctrl+C anytime to restore {orig_pct}%.",
         flush=True,
     )
+    check_background_quiet_preflight()
 
     def handle_sig(_signum, _frame):
         raise KeyboardInterrupt()
@@ -225,7 +243,7 @@ def run_brightness_sweep(
                 print(f"[Step {step_idx}/{total_steps} · screen-off] Turning panel off via Hyprland DPMS...", flush=True)
                 _set_dpms("off")
                 dpms_off = True
-                screen_off_res = _sample_window(bats, settle_secs, sample_secs)
+                screen_off_res = _sample_window(bats, settle_secs, sample_secs, label="screen-off")
                 _set_dpms("on")
                 dpms_off = False
                 print(f"[Step {step_idx}/{total_steps} · screen-off] median={screen_off_res['watts_median']} W", flush=True)
@@ -236,10 +254,11 @@ def run_brightness_sweep(
                 raw = max(1, round(max_brightness * clamped / 100.0))
                 _set_brightness(device, raw)
                 print(f"[Step {step_idx}/{total_steps} · {clamped}%] Settling {settle_secs}s then sampling {sample_secs}s...", flush=True)
-                stats = _sample_window(bats, settle_secs, sample_secs)
+                stats = _sample_window(bats, settle_secs, sample_secs, label=f"{clamped}%")
                 row = {"pct": clamped, "raw": raw, **stats}
                 points.append(row)
-                print(f"[Step {step_idx}/{total_steps} · {clamped}%] median={stats['watts_median']} W ({stats['samples']} samples)", flush=True)
+                tag = " [noisy]" if not (stats.get("quality") or {}).get("clean", True) else ""
+                print(f"[Step {step_idx}/{total_steps} · {clamped}%] median={stats['watts_median']} W ({stats['samples']} samples){tag}", flush=True)
         finally:
             signal.signal(signal.SIGTERM, prev_sigterm)
             if dpms_off and shutil.which("hyprctl"):
@@ -343,12 +362,16 @@ def format_human(report: dict, *, in_wizard: bool = False) -> str:
         for p in curve["points"]:
             bar_len = max(1, round(24 * p["watts_median"] / max_w))
             hrs = f"{p['est_hours']:.1f} h" if p["est_hours"] is not None else "—"
+            flag = "  [noisy]" if p.get("noisy") else ""
             lines.append(
-                f"{int(p['pct']):>6}% {p['watts_median']:>8.2f}W {p['delta_vs_min_w']:>+8.2f}W {hrs:>9}  {'#' * bar_len}"
+                f"{int(p['pct']):>6}% {p['watts_median']:>8.2f}W {p['delta_vs_min_w']:>+8.2f}W {hrs:>9}  {'#' * bar_len}{flag}"
             )
         if curve.get("recommendation"):
             lines.append("")
             lines.append(f"Takeaway: {curve['recommendation']}")
+        if curve.get("noisy_steps"):
+            steps_txt = ", ".join(f"{s}%" for s in curve["noisy_steps"])
+            lines.append(f"Warning: Background CPU/watt spikes were detected during step(s) {steps_txt} — treat those points with caution.")
         if curve.get("non_monotonic"):
             lines.append("Note: Higher brightness read lower than a dimmer step — background CPU/network activity drifted during the sweep.")
         if not in_wizard and not _has_idle_dim_plugin():

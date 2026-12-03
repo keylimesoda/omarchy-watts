@@ -364,6 +364,11 @@ def summarize_human_status(doc: dict) -> dict:
     gauge_lines = format_target_gauge(idle_target)
     if gauge_lines:
         body.extend(gauge_lines)
+        noise = summary.get("measurement_noise") or {}
+        if on_battery and noise.get("clean") is False:
+            who = ", ".join(f"{c['name']} ~{c['cpu_pct']:.0f}%" for c in (noise.get("culprits") or [])[:2])
+            detail = f" ({who})" if who else ""
+            body.append(f"⚠ Reading included active CPU{detail} — pause busy apps for a clean score.")
         body.append("")
     if healthy_tags:
         body.append("Already working well:  " + "  ·  ".join(f"✓ {t}" for t in healthy_tags[:5]))
@@ -527,6 +532,8 @@ def build_theme_post_actions(report: dict, on_battery: bool) -> list[tuple[str, 
     top = recs.get("top_efficient_themes") or []
 
     if isinstance(lm, dict):
+        if lm.get("confidence") == "low":
+            return [("keep", f"Keep '{active or 'my current theme'}' (measurement was noisy — re-run quieter)")]
         delta = lm.get("delta_b_minus_a_w")
         hrs = lm.get("estimated_hours_change")
         theme_a = lm.get("theme_a")
