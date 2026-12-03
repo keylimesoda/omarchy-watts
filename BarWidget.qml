@@ -51,6 +51,50 @@ BarWidget {
         return "Paused while plugged in (resumes on battery)"
     }
 
+    // Live efficiency score updated automatically from the rolling 2-minute quiet floor
+    // (or live discharge watts right after unplugging) — zero extra polling.
+    readonly property var liveScore: {
+        const low = wattsService ? wattsService.targetLowW : 3.5
+        const high = wattsService ? wattsService.targetHighW : 5.5
+        const label = wattsService ? wattsService.hardwareClassLabel : "Linux laptop"
+        const goalTxt = label + " goal " + I18n.formatNumber(low, 1) + "–" + I18n.formatNumber(high, 1) + " W"
+
+        const refW = (windowStats && windowStats.count >= 15)
+            ? windowStats.min
+            : (watts >= 0 ? watts : null)
+        const refLabel = (windowStats && windowStats.count >= 15) ? "2-min floor" : "live"
+
+        if (refW === null || !isFinite(refW)) {
+            return { score: null, pct: 0, label: label, caption: goalTxt + " · unplug to score", inZone: false }
+        }
+
+        let score = 0
+        let detail = ""
+        let inZone = false
+        if (refW <= low) {
+            score = 100
+            inZone = true
+            detail = "floor reached!"
+        } else if (refW <= high) {
+            score = Math.min(99, Math.max(85, Math.round(85 + 14 * (high - refW) / Math.max(0.1, high - low))))
+            inZone = true
+            detail = "in the zone!"
+        } else if (refW <= high + 2.5) {
+            score = Math.min(84, Math.max(55, Math.round(84 - 29 * (refW - high) / 2.5)))
+            detail = I18n.formatNumber(refW - high, 1) + " W above goal"
+        } else {
+            score = Math.max(10, Math.round(54 - (refW - (high + 2.5)) * 6))
+            detail = I18n.formatNumber(refW - high, 1) + " W above goal"
+        }
+        return {
+            score: score,
+            pct: score / 100.0,
+            label: label,
+            inZone: inZone,
+            caption: goalTxt + " · " + refLabel + " " + I18n.formatNumber(refW, 1) + " W (" + detail + ")"
+        }
+    }
+
     // In-memory history; no periodic disk writes.
     PersistentProperties {
         id: history
@@ -284,6 +328,62 @@ BarWidget {
                           + I18n.formatNumber(root.windowStats.max, 1) + " W  ·  avg "
                           + I18n.formatNumber(root.windowStats.avg, 1) + " W"
                         : "Unplug AC to track live discharge history"
+                    color: Commons.Color.foreground
+                    opacity: 0.7
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                }
+            }
+
+            Column {
+                width: parent.width
+                spacing: Style.space(4)
+
+                Item {
+                    width: parent.width
+                    height: scoreTitle.implicitHeight
+
+                    Text {
+                        id: scoreTitle
+                        anchors.left: parent.left
+                        textFormat: Text.PlainText
+                        text: "Hardware score"
+                        color: Commons.Color.foreground
+                        opacity: 0.85
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                    }
+
+                    Text {
+                        anchors.right: parent.right
+                        textFormat: Text.PlainText
+                        text: root.liveScore.score !== null ? root.liveScore.score + " / 100" : "—"
+                        color: root.liveScore.inZone ? Commons.Color.accent : Commons.Color.foreground
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: 5
+                    radius: 3
+                    color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.16)
+
+                    Rectangle {
+                        width: Math.max(0, Math.round(parent.width * root.liveScore.pct))
+                        height: parent.height
+                        radius: parent.radius
+                        color: Commons.Color.accent
+                    }
+                }
+
+                Text {
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                    text: root.liveScore.caption
                     color: Commons.Color.foreground
                     opacity: 0.7
                     font.family: Style.font.family

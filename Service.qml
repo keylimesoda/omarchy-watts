@@ -22,6 +22,10 @@ Item {
     property int idleDimTimeout: 60
     property int idleDimPercent: 10
 
+    property string hardwareClassLabel: "Linux laptop"
+    property real targetLowW: 3.5
+    property real targetHighW: 5.5
+
     property bool dimmed: false
     property int savedBrightness: 0
     property int dimBrightness: 0
@@ -52,6 +56,44 @@ Item {
             waitForEnd: true
             onStreamFinished: {
                 root.device = String(text || "").trim()
+            }
+        }
+    }
+
+    // One-shot hardware-class idle wattage target lookup at startup (no polling).
+    Process {
+        id: hardwareDiscovery
+        command: [
+            "python3", "-c",
+            "import json, pathlib, re\n" +
+            "cpu = ''\n" +
+            "p = pathlib.Path('/proc/cpuinfo')\n" +
+            "if p.is_file():\n" +
+            "  for ln in p.read_text(errors='ignore').splitlines():\n" +
+            "    if ln.lower().startswith('model name'): cpu = ln.split(':', 1)[1].strip(); break\n" +
+            "c = cpu.lower()\n" +
+            "gpus = [d for d in pathlib.Path('/sys/bus/pci/devices').glob('*') if (d/'class').is_file() and (d/'class').read_text(errors='ignore').strip()[:6] in ('0x0300','0x0302')]\n" +
+            "hybrid = len(gpus) > 1\n" +
+            "ws = bool(re.search(r'\\b(i[579]-\\d{4,5}h[xk]?|ultra\\s+x?[579]\\s+\\d{3}hx|ryzen\\s+[579]\\s+\\d{4}hx)\\b', c))\n" +
+            "ulp = bool('apple' in c or 'core(tm) ultra' in c or 'core ultra' in c or 'ryzen ai' in c or re.search(r'\\bultra\\s+x?[579]\\s+[123]\\d{2}[uvh]?\\b', c))\n" +
+            "ub = bool(re.search(r'\\b(i[357]-\\d{4,5}[upg]\\d?|ryzen\\s+[357]\\s+\\d{4}u)\\b', c) or '11th gen' in c or '12th gen' in c or '13th gen' in c)\n" +
+            "if hybrid or ws: out = ('Dedicated-GPU laptop' if hybrid else 'Performance laptop', 4.5, 7.0)\n" +
+            "elif ulp: out = ('Modern ultra-efficient laptop', 2.5, 4.0)\n" +
+            "elif ub: out = ('Ultrabook', 3.0, 4.5)\n" +
+            "else: out = ('Linux laptop', 3.5, 5.5)\n" +
+            "print(json.dumps({'label': out[0], 'low': out[1], 'high': out[2]}))"
+        ]
+        stdout: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                const raw = String(text || "").trim()
+                if (!raw) return
+                try {
+                    const parsed = JSON.parse(raw)
+                    if (typeof parsed.label === "string" && parsed.label) root.hardwareClassLabel = parsed.label
+                    if (typeof parsed.low === "number" && parsed.low > 0) root.targetLowW = parsed.low
+                    if (typeof parsed.high === "number" && parsed.high > root.targetLowW) root.targetHighW = parsed.high
+                } catch (e) {}
             }
         }
     }
@@ -207,7 +249,12 @@ Item {
                 dimPercent: root.idleDimPercent,
                 dimmed: root.dimmed,
                 idle: idle.isIdle,
-                failed: root.failed
+                failed: root.failed,
+                hardwareTarget: {
+                    label: root.hardwareClassLabel,
+                    lowW: root.targetLowW,
+                    highW: root.targetHighW
+                }
             })
         }
         function toggleIdleDim(): string {
@@ -234,6 +281,7 @@ Item {
     Component.onCompleted: {
         loadSettings()
         backlightDiscovery.running = true
+        hardwareDiscovery.running = true
     }
 
     Component.onDestruction: {

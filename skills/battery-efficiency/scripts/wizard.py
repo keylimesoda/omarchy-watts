@@ -29,6 +29,40 @@ from platform_inventory import hyprland_set_option
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parents[2]
+
+
+def is_ai_skill_installed(home: Path | None = None) -> bool:
+    """Return True if the bundled battery-efficiency AI skill is installed in any standard agent dir."""
+    base = home if home is not None else Path.home()
+    candidates = (
+        base / ".agents/skills/battery-efficiency/SKILL.md",
+        base / ".claude/skills/battery-efficiency/SKILL.md",
+        base / ".codex/skills/battery-efficiency/SKILL.md",
+        base / ".gemini/config/skills/battery-efficiency/SKILL.md",
+    )
+    return any(p.is_file() for p in candidates)
+
+
+def build_ai_prompt(doc: dict) -> str:
+    """Build a crisp, ready-to-paste prompt for an AI coding agent using the battery-efficiency skill."""
+    analysis = doc.get("analysis") or {}
+    summary = analysis.get("summary") or {}
+    laptop = summary.get("laptop") or "my laptop"
+    watts = summary.get("watts_median")
+    target = summary.get("idle_target") or {}
+    low_w = target.get("target_low_w")
+    high_w = target.get("target_high_w")
+    if isinstance(watts, (int, float)) and low_w is not None and high_w is not None:
+        return (
+            f"Use the battery-efficiency skill to find why my {laptop} is drawing {watts:.1f} W "
+            f"vs. its {low_w:.1f}–{high_w:.1f} W idle target — check CPU package C-states, GPU sleep, "
+            f"bar plugins/quickshell, and kernel wakeups."
+        )
+    return (
+        f"Use the battery-efficiency skill to run a deep idle & light-use battery audit on my {laptop} "
+        f"— check CPU package C-states, GPU sleep, bar plugins, and wakeups."
+    )
 
 
 # Plain-English translations of technical recipe & finding IDs.
@@ -419,6 +453,9 @@ def build_home_actions(status: dict, applied_count: int = 0) -> list[tuple[str, 
 
     if not recipes and status.get("on_battery"):
         actions.append(("quiet_idle", "Measure true quiet idle (~30s hands-off)"))
+        tier = (status.get("idle_target") or {}).get("tier")
+        if tier in ("close", "high"):
+            actions.append(("ai_deep_dive", "Go deeper with AI hardware tuning (C-states, GPU, wakeups)"))
 
     if status.get("panel_type") == "oled" and "omarchy-theme" in status.get("open_ids", set()):
         actions.append(("themes", "Try a darker theme for your OLED screen"))
@@ -615,12 +652,13 @@ def _apply_recipes_flow(recipes: list[str], before_doc: dict, plain: bool) -> di
     return None
 
 
-def _run_display_flow(tool_args: list[str], preflight_msg: str, plain: bool) -> None:
+def _run_display_flow(tool_args: list[str], preflight_msg: str, plain: bool) -> bool:
+    changed = False
     if preflight_msg:
         _clear_screen(plain)
         _render_card("Before we start", [preflight_msg, "Your screen stays awake automatically and restores when done.", "Press Ctrl+C anytime to cancel safely."], plain=plain)
         if not confirm("Start measurement now?", plain=plain):
-            return
+            return False
         print("")
 
     with tempfile.TemporaryDirectory(prefix="omarchy-watts-disp-") as tmp:
@@ -628,17 +666,17 @@ def _run_display_flow(tool_args: list[str], preflight_msg: str, plain: bool) -> 
         rc = run_tool("audit-display.py", [*tool_args, "--out", str(out_path)])
         if rc != 0 or not out_path.is_file():
             pause(plain)
-            return
+            return False
         try:
             report = json.loads(out_path.read_text())
         except (OSError, json.JSONDecodeError):
             pause(plain)
-            return
+            return False
 
     actions = build_display_post_actions(report)
     if not actions:
         pause(plain)
-        return
+        return False
 
     sweep = report.get("brightness_sweep") or {}
     ksweep = report.get("keyboard_sweep") or {}
@@ -647,11 +685,12 @@ def _run_display_flow(tool_args: list[str], preflight_msg: str, plain: bool) -> 
     while True:
         picked = choose_one("Want me to apply what we just learned?", actions, plain=plain)
         if picked in (None, "keep"):
-            return
+            return changed
         if picked.startswith("set_bright:"):
             pct = int(picked.split(":", 1)[1])
             if _apply_brightness_pct(sweep.get("device") or "", int(sweep.get("max_brightness") or 0), pct):
                 print(f"✓ Screen brightness set to {pct}%.")
+                changed = True
                 actions = [a for a in actions if a[0] != picked]
         elif picked == "pick_bright":
             opts = [
@@ -663,49 +702,51 @@ def _run_display_flow(tool_args: list[str], preflight_msg: str, plain: bool) -> 
             if chosen not in (None, "back"):
                 if _apply_brightness_pct(sweep.get("device") or "", int(sweep.get("max_brightness") or 0), int(chosen)):
                     print(f"✓ Screen brightness set to {chosen}%.")
+                    changed = True
         elif picked == "kbd_off":
             if _apply_keyboard_level(ksweep.get("device") or "", 0):
                 print("✓ Keyboard backlight turned off.")
+                changed = True
                 actions = [a for a in actions if a[0] != "kbd_off"]
         if len(actions) <= 1:
             pause(plain)
-            return
+            return changed
 
 
-def _run_themes_flow(plain: bool, on_battery: bool) -> None:
+def _run_themes_flow(plain: bool, on_battery: bool) -> bool:
     _clear_screen(plain)
     with tempfile.TemporaryDirectory(prefix="omarchy-watts-themes-") as tmp:
         out_path = Path(tmp) / "themes.json"
         rc = run_tool("audit-themes.py", ["--out", str(out_path)])
         if rc != 0 or not out_path.is_file():
             pause(plain)
-            return
+            return False
         try:
             report = json.loads(out_path.read_text())
         except (OSError, json.JSONDecodeError):
             pause(plain)
-            return
+            return False
 
     actions = build_theme_post_actions(report, on_battery)
     if not actions:
         pause(plain)
-        return
+        return False
 
     themes = (report.get("discovered") or {}).get("themes") or []
     while True:
         picked = choose_one("Theme options:", actions, plain=plain)
         if picked in (None, "keep"):
-            return
+            return False
         if picked.startswith("set_theme:"):
             target = picked.split(":", 1)[1]
             if _apply_omarchy_theme(target):
                 print(f"✓ Switched theme to '{target}'.")
                 pause(plain)
-            return
+                return True
+            return False
         if picked.startswith("live_pair:"):
             _, a, b = picked.split(":", 2)
-            _run_live_theme_ab(a, b, plain)
-            return
+            return _run_live_theme_ab(a, b, plain)
         if picked == "pick_live_ab":
             opts = [(t["name"], f"{t['name']} (OLED score {t['oled_power_index']})") for t in themes]
             a = choose_one("First theme:", [*opts, ("back", "← Cancel")], plain=plain)
@@ -714,11 +755,10 @@ def _run_themes_flow(plain: bool, on_battery: bool) -> None:
             b = choose_one("Second theme:", [*[o for o in opts if o[0] != a], ("back", "← Cancel")], plain=plain)
             if b in (None, "back"):
                 continue
-            _run_live_theme_ab(a, b, plain)
-            return
+            return _run_live_theme_ab(a, b, plain)
 
 
-def _run_live_theme_ab(theme_a: str, theme_b: str, plain: bool) -> None:
+def _run_live_theme_ab(theme_a: str, theme_b: str, plain: bool) -> bool:
     _clear_screen(plain)
     _render_card(
         f"Comparing '{theme_a}' vs '{theme_b}'",
@@ -726,39 +766,42 @@ def _run_live_theme_ab(theme_a: str, theme_b: str, plain: bool) -> None:
         plain=plain,
     )
     if not confirm("Start comparison now?", plain=plain):
-        return
+        return False
     print("")
     with tempfile.TemporaryDirectory(prefix="omarchy-watts-theme-ab-") as tmp:
         out_path = Path(tmp) / "theme_ab.json"
         rc = run_tool("audit-themes.py", ["--measure-live", theme_a, theme_b, "--out", str(out_path)])
         if rc != 0 or not out_path.is_file():
             pause(plain)
-            return
+            return False
         try:
             report = json.loads(out_path.read_text())
         except (OSError, json.JSONDecodeError):
             pause(plain)
-            return
+            return False
 
     actions = build_theme_post_actions(report, on_battery=True)
     if not actions:
         pause(plain)
-        return
+        return False
     picked = choose_one("Want me to apply the winning theme?", actions, plain=plain)
     if picked and picked.startswith("set_theme:"):
         target = picked.split(":", 1)[1]
         if _apply_omarchy_theme(target):
             print(f"✓ Switched theme to '{target}'.")
             pause(plain)
+            return True
+    return False
 
 
-def _run_visuals_flow(plain: bool, on_battery: bool, *, preset_mode: str | None = None) -> None:
+def _run_visuals_flow(plain: bool, on_battery: bool, *, preset_mode: str | None = None) -> bool:
+    changed = False
     _clear_screen(plain)
     if not on_battery:
         _render_card("Desktop effects & plugins", ["Unplug AC power to measure how much battery desktop effects or bar plugins use."], plain=plain)
         run_tool("audit-visuals.py", ["--inspect"])
         pause(plain)
-        return
+        return False
 
     mode = preset_mode or choose_one(
         "What would you like to test?",
@@ -771,7 +814,7 @@ def _run_visuals_flow(plain: bool, on_battery: bool, *, preset_mode: str | None 
         plain=plain,
     )
     if mode in (None, "back"):
-        return
+        return False
 
     tool_args = ["--effects", "animations"] if mode == "animations" else ([] if mode == "effects" else ["--effects", "", "--plugins"])
     with tempfile.TemporaryDirectory(prefix="omarchy-watts-vis-") as tmp:
@@ -779,37 +822,39 @@ def _run_visuals_flow(plain: bool, on_battery: bool, *, preset_mode: str | None 
         rc = run_tool("audit-visuals.py", [*tool_args, "--out", str(out_path)])
         if rc != 0 or not out_path.is_file():
             pause(plain)
-            return
+            return False
         try:
             report = json.loads(out_path.read_text())
         except (OSError, json.JSONDecodeError):
             pause(plain)
-            return
+            return False
 
     actions = build_visuals_post_actions(report)
     if not actions:
         print("\nEverything tested was practically free — keep your effects!")
         pause(plain)
-        return
+        return False
 
     while True:
         picked = choose_one("Want me to trim any costly items we found?", actions, plain=plain)
         if picked in (None, "keep"):
-            return
+            return changed
         if picked.startswith("disable_plugin:"):
             pid = picked.split(":", 1)[1]
             if subprocess.run(["omarchy", "plugin", "disable", pid], check=False, stdout=subprocess.DEVNULL).returncode == 0:
                 print(f"✓ Turned off '{pid}' (re-enable anytime with: omarchy plugin enable {pid}).")
+                changed = True
                 actions = [a for a in actions if a[0] != picked]
         elif picked.startswith("set_hypr:"):
             _, rest = picked.split(":", 1)
             opt, raw_val = rest.rsplit(":", 1)
             if hyprland_set_option(opt, json.loads(raw_val)):
                 print(f"✓ Applied {opt}={json.loads(raw_val)} for this session.")
+                changed = True
                 actions = [a for a in actions if a[0] != picked]
         if len(actions) <= 1:
             pause(plain)
-            return
+            return changed
 
 
 def summarize_phases_for_human(records: list[dict]) -> dict:
@@ -982,9 +1027,54 @@ def _flow_quiet_idle(plain: bool) -> dict | None:
     return None
 
 
+def _flow_ai_deep_dive(doc: dict, plain: bool) -> None:
+    """Bridge the user to the bundled battery-efficiency AI agent skill for deep hardware tuning."""
+    installer = REPO_ROOT / "install-skill.sh"
+    prompt = build_ai_prompt(doc)
+    while True:
+        installed = is_ai_skill_installed()
+        body = [
+            "Core settings look good, so remaining watts usually come from deeper hardware",
+            "behavior: CPU package C-states, GPU sleep (RC6), USB autosuspend, or bar plugins.",
+            "",
+            f"AI Skill (battery-efficiency):  {'✓ Installed' if installed else 'Not installed yet'}",
+            "",
+            "Ask your AI coding agent (Claude Code, Codex, Antigravity, Gemini CLI):",
+            f'  "{prompt}"',
+        ]
+        _clear_screen(plain)
+        _render_card("Go Deeper with AI Hardware Tuning", body, plain=plain)
+
+        opts: list[tuple[str, str]] = []
+        if not installed and installer.is_file():
+            opts.append(("install_skill", "Install the battery-efficiency AI skill now"))
+        if shutil.which("wl-copy"):
+            opts.append(("copy_prompt", "Copy prompt to clipboard"))
+        opts.append(("back", "← Back"))
+
+        choice = choose_one("What would you like to do?", opts, plain=plain)
+        if choice in (None, "back"):
+            return
+        if choice == "install_skill":
+            res = subprocess.run([str(installer)], check=False)
+            if res.returncode == 0:
+                print("\n✓ Installed battery-efficiency skill! Start a fresh agent session and paste the prompt above.")
+            else:
+                print(f"\nSkill installer exited with code {res.returncode}.")
+            pause(plain)
+        elif choice == "copy_prompt":
+            res = subprocess.run(["wl-copy"], input=prompt, text=True, check=False)
+            if res.returncode == 0:
+                print("\n✓ Prompt copied to clipboard — paste it into your AI coding agent!")
+            else:
+                print("\nCould not access clipboard.")
+            pause(plain)
+
+
 def _flow_optimize_further(doc: dict, status: dict, plain: bool) -> dict | None:
     on_battery = status["on_battery"]
     updated_doc: dict | None = None
+    settings_changed = False
     while True:
         _clear_screen(plain)
         _render_card(
@@ -1011,10 +1101,15 @@ def _flow_optimize_further(doc: dict, status: dict, plain: bool) -> dict | None:
         opts.append(("visuals", "Test if desktop animations or bar plugins cost battery"))
         if on_battery:
             opts.append(("phases", "Separate open-window rendering from background idle (~3.5 min)"))
+        opts.append(("ai_deep_dive", "Go deeper with AI hardware tuning (C-states, GPU, wakeups)"))
         opts.append(("back", "← Back"))
 
         choice = choose_one("Choose an area to explore:", opts, plain=plain)
         if choice in (None, "back"):
+            if settings_changed and updated_doc is None:
+                refreshed = _quiet_run_json("Updating your hardware score quietly (4s — hands off)...", "doctor.py", ["--seconds", "4"], plain=plain)
+                if isinstance(refreshed, dict) and "analysis" in refreshed:
+                    return refreshed
             return updated_doc
         if choice == "quiet_idle":
             res_doc = _flow_quiet_idle(plain)
@@ -1027,24 +1122,34 @@ def _flow_optimize_further(doc: dict, status: dict, plain: bool) -> dict | None:
                 status = summarize_human_status(updated_doc)
                 on_battery = status["on_battery"]
         elif choice == "bright_curve":
-            _run_display_flow(
+            if _run_display_flow(
                 [],
                 "Your screen will step through 5 brightness levels (~5 min hands-off) to find the efficiency sweet spot.",
                 plain,
-            )
+            ):
+                settings_changed = True
+                updated_doc = None
         elif choice == "kbd_sweep":
-            _run_display_flow(
+            if _run_display_flow(
                 ["--keyboard-only"],
                 "Your keyboard backlight will toggle off vs. max (~1.5 min hands-off) to measure its real draw.",
                 plain,
-            )
+            ):
+                settings_changed = True
+                updated_doc = None
         elif choice == "disp_inspect":
             run_tool("audit-display.py", ["--inspect"])
             pause(plain)
         elif choice == "themes":
-            _run_themes_flow(plain, on_battery)
+            if _run_themes_flow(plain, on_battery):
+                settings_changed = True
+                updated_doc = None
         elif choice == "visuals":
-            _run_visuals_flow(plain, on_battery)
+            if _run_visuals_flow(plain, on_battery):
+                settings_changed = True
+                updated_doc = None
+        elif choice == "ai_deep_dive":
+            _flow_ai_deep_dive(updated_doc or doc, plain)
         elif choice == "phases":
             _clear_screen(plain)
             _render_card(
@@ -1153,18 +1258,29 @@ def main() -> None:
             print("Could not read system battery status.")
             raise SystemExit(1)
 
+        start_score = ((doc.get("analysis") or {}).get("summary") or {}).get("idle_target", {}).get("score_pct")
+        best_score = start_score
+
         while True:
             status = summarize_human_status(doc)
+            cur_score = (status.get("idle_target") or {}).get("score_pct")
+            if isinstance(cur_score, int):
+                if best_score is None or cur_score > best_score:
+                    best_score = cur_score
+            card_body = list(status["body"])
+            if isinstance(start_score, int) and isinstance(best_score, int) and best_score > start_score:
+                card_body.insert(2, f"Session best: {best_score}/100 (+{best_score - start_score} pts since start)")
+
             st = capture_tool_json("tune.py", ["status"])
             applied_count = len((st or {}).get("applied") or []) if isinstance(st, dict) else 0
 
             _clear_screen(args.plain)
-            _render_card(status["headline"], status["body"], plain=args.plain, subtitle=status["subline"])
+            _render_card(status["headline"], card_body, plain=args.plain, subtitle=status["subline"])
 
             actions = build_home_actions(status, applied_count=applied_count)
             choice = choose_one("What would you like to do?", actions, plain=args.plain)
             if choice in (None, "done"):
-                print("\nAll set! Watch the Watts meter on a quiet desktop to see your true idle draw.")
+                print("\nAll set! Click the Watts bar widget anytime to watch your live Hardware Score.")
                 return
 
             if choice == "apply_all":
@@ -1192,12 +1308,17 @@ def main() -> None:
                 updated = _flow_quiet_idle(args.plain)
                 if updated is not None:
                     doc = updated
+            elif choice == "ai_deep_dive":
+                _flow_ai_deep_dive(doc, args.plain)
             elif choice == "bg_apps":
                 updated = _flow_background_apps(doc, args.plain)
                 if updated is not None:
                     doc = updated
             elif choice == "themes":
-                _run_themes_flow(args.plain, status["on_battery"])
+                if _run_themes_flow(args.plain, status["on_battery"]):
+                    refreshed = _quiet_run_json("Updating your hardware score quietly (4s — hands off)...", "doctor.py", ["--seconds", "4"], plain=args.plain)
+                    if isinstance(refreshed, dict) and "analysis" in refreshed:
+                        doc = refreshed
             elif choice == "deeper":
                 updated = _flow_optimize_further(doc, status, args.plain)
                 if updated is not None:

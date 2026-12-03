@@ -831,6 +831,47 @@ class DoctorAndTuneTests(unittest.TestCase):
             self.assertEqual(rev["status"], "reverted")
             self.assertFalse(settings_file.exists())
 
+        # 5. AI skill bridge surfaces when core settings are done but draw is still above target
+        high_but_clean_doc = {
+            "analysis": {
+                "summary": {
+                    "laptop": "ThinkPad X1 Nano",
+                    "panel_type": "ips",
+                    "has_battery": True,
+                    "on_battery": True,
+                    "watts_median": 5.8,
+                    "full_wh": 50.0,
+                    "est_hours": 8.6,
+                    "quick_win_recipes": [],
+                    "idle_target": {
+                        "class_label": "Ultrabook",
+                        "target_low_w": 3.0,
+                        "target_high_w": 4.5,
+                        "score_pct": 69,
+                        "tier": "close",
+                        "status_line": "1.3 W from the target zone",
+                    },
+                },
+                "findings": [],
+            },
+            "snapshot": {"display": {"keyboard_backlights": []}},
+        }
+        st_high = wizard.summarize_human_status(high_but_clean_doc)
+        high_keys = [k for k, _ in wizard.build_home_actions(st_high)]
+        self.assertIn("quiet_idle", high_keys)
+        self.assertIn("ai_deep_dive", high_keys)
+        prompt = wizard.build_ai_prompt(high_but_clean_doc)
+        self.assertIn("5.8 W", prompt)
+        self.assertIn("3.0–4.5 W", prompt)
+        self.assertIn("battery-efficiency", prompt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            self.assertFalse(wizard.is_ai_skill_installed(fake_home))
+            (fake_home / ".agents/skills/battery-efficiency").mkdir(parents=True)
+            (fake_home / ".agents/skills/battery-efficiency/SKILL.md").write_text("# skill\n")
+            self.assertTrue(wizard.is_ai_skill_installed(fake_home))
+
 
 if __name__ == "__main__":
     unittest.main()
