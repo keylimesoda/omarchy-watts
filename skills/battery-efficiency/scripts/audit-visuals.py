@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 from battery import battery_metadata, battery_watts_sample, discover_system_batteries, hours_gained, total_full_wh
-from platform_inventory import hyprland_set_option, hyprland_visual_options
+from platform_inventory import hyprland_set_option, hyprland_visual_options, temporary_measurement_guard
 
 
 MOTION_EFFECTS = {"animations", "blur", "shadow", "dim_inactive"}
@@ -488,13 +488,8 @@ def main() -> None:
         }
         trials: list[dict] = []
         stimulus_desc = "static"
-        stay_awake_activated = False
         if not args.inspect:
-            state_file = Path.home() / ".local/state/omarchy/indicators/stay-awake"
-            if shutil.which("omarchy-toggle-idle") and not state_file.exists():
-                res = subprocess.run(["omarchy-toggle-idle", "stay-awake"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                stay_awake_activated = res.returncode == 0
-            try:
+            with temporary_measurement_guard():
                 effect_names = [e.strip() for e in args.effects.split(",") if e.strip()]
                 if effect_names:
                     eff_trials, stimulus_desc = measure_effects(
@@ -506,9 +501,6 @@ def main() -> None:
                     trials.extend(eff_trials)
                 if args.plugins:
                     trials.extend(measure_plugins(settle_secs=args.settle_secs, sample_secs=args.sample_secs))
-            finally:
-                if stay_awake_activated and shutil.which("omarchy-toggle-idle"):
-                    subprocess.run(["omarchy-toggle-idle", "allow-idle"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         report = {
             "inspect": inspect_info,

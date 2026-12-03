@@ -27,7 +27,7 @@ IDLE_DIM_MANIFEST = {
     "name": "Idle dimming",
     "version": "1.0.0",
     "author": "local",
-    "description": "Dim the internal backlight after 60 seconds idle and restore it on activity, respecting idle inhibitors and Stay Awake.",
+    "description": "Dim the internal backlight after 60 seconds idle on battery and restore it on activity or AC power.",
     "kinds": ["service"],
     "entryPoints": {"service": "Service.qml"},
 }
@@ -35,22 +35,21 @@ IDLE_DIM_MANIFEST = {
 IDLE_DIM_SERVICE_QML = """import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Services.UPower
 import Quickshell.Wayland
 
 Item {
     id: root
     property var shell: null
     property string device: ""
-    readonly property string indicators: Quickshell.env("HOME") + "/.local/state/omarchy/indicators"
-    property bool checked: false
-    property bool stayAwake: false
     property bool dimmed: false
     property int savedBrightness: 0
     property int dimBrightness: 0
     property string operation: ""
     property bool failed: false
-    readonly property bool dimmingEnabled: device !== "" && checked && !stayAwake
-    readonly property bool wantDim: dimmingEnabled && (idle.isIdle || previewTimer.running)
+    readonly property bool onBattery: !!UPower.onBattery
+    readonly property bool dimmingEnabled: device !== "" && onBattery
+    readonly property bool wantDim: (dimmingEnabled && idle.isIdle) || (device !== "" && previewTimer.running)
     onWantDimChanged: { failed = false; reconcile() }
 
     Process {
@@ -65,7 +64,6 @@ Item {
             waitForEnd: true
             onStreamFinished: {
                 root.device = String(text || "").trim()
-                if (root.device !== "") probe.running = true
             }
         }
     }
@@ -127,24 +125,6 @@ Item {
         respectInhibitors: true
     }
 
-    FileView {
-        id: indicatorWatcher
-        path: root.indicators
-        watchChanges: true
-        printErrors: false
-        onFileChanged: if (!probe.running) probe.running = true
-    }
-
-    Process {
-        id: probe
-        command: ["test", "-f", root.indicators + "/stay-awake"]
-        onExited: function(code) {
-            root.stayAwake = code === 0
-            root.checked = true
-            indicatorWatcher.reload()
-        }
-    }
-
     Timer { id: previewTimer; interval: 3000; onRunningChanged: Qt.callLater(root.reconcile) }
 
     IpcHandler {
@@ -152,6 +132,7 @@ Item {
         function status(): string {
             return JSON.stringify({
                 device: root.device,
+                onBattery: root.onBattery,
                 enabled: root.dimmingEnabled,
                 timeout: idle.timeout,
                 dimmed: root.dimmed,
@@ -187,7 +168,7 @@ RECIPES_META = {
     "idle-dim-service": {
         "tier": 1,
         "requires_root": False,
-        "summary": "Install generalized local.idle-dim Omarchy service (dims panel to 10% after 60s idle)",
+        "summary": "Enable battery-only idle dimming (dims panel to 10% after 60s idle on battery; pauses on AC)",
     },
     "power-profile-saver": {
         "tier": 1,
@@ -365,9 +346,12 @@ def plan_recipe(ctx: TuneContext, recipe_id: str) -> dict:
     if recipe_id == "omarchy-idle":
         actions.append(f"Update {ctx.home / '.config/omarchy/shell.json'}: idle.screensaver=0, idle.lock=180 (backing up original)")
     elif recipe_id == "idle-dim-service":
-        pdir = ctx.home / ".config/omarchy/plugins/local.idle-dim"
-        actions.append(f"Create {pdir}/manifest.json and {pdir}/Service.qml")
-        actions.append("Run `omarchy plugin validate` and `omarchy plugin enable local.idle-dim`")
+        if (ctx.home / ".config/omarchy/plugins/omarchy-watts/Service.qml").is_file():
+            actions.append(f"Enable built-in battery-only auto-dim in {ctx.state_dir / 'settings.json'} (toggleable anytime from the Watts widget)")
+        else:
+            pdir = ctx.home / ".config/omarchy/plugins/local.idle-dim"
+            actions.append(f"Create {pdir}/manifest.json and {pdir}/Service.qml")
+            actions.append("Run `omarchy plugin validate` and `omarchy plugin enable local.idle-dim`")
     elif recipe_id == "power-profile-saver":
         actions.append("Run `powerprofilesctl set power-saver` (recording previous profile for revert)")
     elif recipe_id == "hyprland-vfr":
@@ -416,21 +400,46 @@ def apply_recipe(ctx: TuneContext, recipe_id: str) -> dict:
                         pid = str(plug.get("id") or "")
                         if plug.get("enabled") and pid.endswith(".idle-dim") and pid != "local.idle-dim":
                             raise RuntimeError(
-                                f"Another idle-dim plugin ('{pid}') is already enabled; skipping local.idle-dim to avoid fighting over brightness."
+                                f"Another idle-dim plugin ('{pid}') is already enabled; skipping to avoid fighting over brightness."
                             )
                 except json.JSONDecodeError:
                     pass
-        pdir = ctx.home / ".config/omarchy/plugins/local.idle-dim"
-        manifest_path = pdir / "manifest.json"
-        service_path = pdir / "Service.qml"
-        files.append(ctx.snapshot_file(recipe_id, manifest_path))
-        files.append(ctx.snapshot_file(recipe_id, service_path))
-        ctx.write_file(manifest_path, json.dumps(IDLE_DIM_MANIFEST, indent=2) + "\n")
-        ctx.write_file(service_path, IDLE_DIM_SERVICE_QML)
-        if ctx.run_system_cmds and shutil.which("omarchy"):
-            ctx.run(["omarchy", "plugin", "validate", str(pdir)], check=True)
-            ctx.run(["omarchy", "plugin", "enable", "local.idle-dim"], check=True)
-        runtime["plugin_dir"] = str(pdir)
+        builtin_service = ctx.home / ".config/omarchy/plugins/omarchy-watts/Service.qml"
+        if builtin_service.is_file():
+            settings_path = ctx.state_dir / "settings.json"
+            files.append(ctx.snapshot_file(recipe_id, settings_path))
+            current_settings: dict = {}
+            if settings_path.is_file():
+                try:
+                    loaded = json.loads(settings_path.read_text())
+                    if isinstance(loaded, dict):
+                        current_settings = loaded
+                except (OSError, json.JSONDecodeError):
+                    pass
+            runtime["mode"] = "omarchy-watts-builtin"
+            runtime["previous_idle_dim"] = bool(current_settings.get("idleDim", False))
+            current_settings["idleDim"] = True
+            current_settings.setdefault("idleDimTimeout", 60)
+            current_settings.setdefault("idleDimPercent", 10)
+            ctx.write_file(settings_path, json.dumps(current_settings, indent=2) + "\n")
+            if ctx.run_system_cmds and shutil.which("quickshell"):
+                ctx.run(
+                    ["quickshell", "ipc", "-p", "/usr/share/omarchy/shell", "call", "omarchy-watts", "setIdleDim", "true"],
+                    check=False,
+                )
+        else:
+            pdir = ctx.home / ".config/omarchy/plugins/local.idle-dim"
+            manifest_path = pdir / "manifest.json"
+            service_path = pdir / "Service.qml"
+            files.append(ctx.snapshot_file(recipe_id, manifest_path))
+            files.append(ctx.snapshot_file(recipe_id, service_path))
+            ctx.write_file(manifest_path, json.dumps(IDLE_DIM_MANIFEST, indent=2) + "\n")
+            ctx.write_file(service_path, IDLE_DIM_SERVICE_QML)
+            if ctx.run_system_cmds and shutil.which("omarchy"):
+                ctx.run(["omarchy", "plugin", "validate", str(pdir)], check=True)
+                ctx.run(["omarchy", "plugin", "enable", "local.idle-dim"], check=True)
+            runtime["mode"] = "standalone-plugin"
+            runtime["plugin_dir"] = str(pdir)
 
     elif recipe_id == "power-profile-saver":
         prev = ""
@@ -543,20 +552,28 @@ def revert_recipe(ctx: TuneContext, recipe_id: str) -> dict:
         return {"id": recipe_id, "status": "not_applied"}
 
     runtime = record.get("runtime") or {}
-    if recipe_id == "idle-dim-service" and ctx.run_system_cmds and shutil.which("omarchy"):
+    if recipe_id == "idle-dim-service" and runtime.get("mode") != "omarchy-watts-builtin" and ctx.run_system_cmds and shutil.which("omarchy"):
         ctx.run(["omarchy", "plugin", "disable", "local.idle-dim"], check=False)
 
     for f_rec in record.get("files") or []:
         ctx.restore_file(f_rec)
 
     if recipe_id == "idle-dim-service":
-        pdir = Path(runtime.get("plugin_dir") or (ctx.home / ".config/omarchy/plugins/local.idle-dim"))
-        if pdir.is_dir():
-            try:
-                if not any(pdir.iterdir()):
-                    pdir.rmdir()
-            except OSError:
-                pass
+        if runtime.get("mode") == "omarchy-watts-builtin":
+            prev_val = "true" if runtime.get("previous_idle_dim") else "false"
+            if ctx.run_system_cmds and shutil.which("quickshell"):
+                ctx.run(
+                    ["quickshell", "ipc", "-p", "/usr/share/omarchy/shell", "call", "omarchy-watts", "setIdleDim", prev_val],
+                    check=False,
+                )
+        else:
+            pdir = Path(runtime.get("plugin_dir") or (ctx.home / ".config/omarchy/plugins/local.idle-dim"))
+            if pdir.is_dir():
+                try:
+                    if not any(pdir.iterdir()):
+                        pdir.rmdir()
+                except OSError:
+                    pass
     elif recipe_id == "power-profile-saver":
         prev = runtime.get("previous_profile")
         if prev and ctx.run_system_cmds and shutil.which("powerprofilesctl"):

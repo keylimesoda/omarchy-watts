@@ -27,7 +27,7 @@ from battery import (
     read_int,
     total_full_wh,
 )
-from platform_inventory import als_sensors
+from platform_inventory import als_sensors, read_omarchy_watts_settings, temporary_measurement_guard
 
 
 def discover_backlights(root: Path = Path("/sys/class/backlight")) -> list[dict]:
@@ -78,35 +78,6 @@ def _set_dpms(state: str) -> None:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-
-
-class _TemporaryStayAwake:
-    """Temporarily enable Omarchy Stay Awake during hands-off sweeps so idle-dim/lock don't interfere."""
-
-    def __init__(self) -> None:
-        self._activated = False
-
-    def __enter__(self) -> "_TemporaryStayAwake":
-        state_file = Path.home() / ".local/state/omarchy/indicators/stay-awake"
-        if shutil.which("omarchy-toggle-idle") and not state_file.exists():
-            res = subprocess.run(
-                ["omarchy-toggle-idle", "stay-awake"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            self._activated = res.returncode == 0
-        return self
-
-    def __exit__(self, _exc_type, _exc, _tb) -> None:
-        if self._activated and shutil.which("omarchy-toggle-idle"):
-            subprocess.run(
-                ["omarchy-toggle-idle", "allow-idle"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            self._activated = False
 
 
 def _set_brightness(device: str, raw_value: int) -> None:
@@ -247,7 +218,7 @@ def run_brightness_sweep(
     screen_off_res = None
     dpms_off = False
     step_idx = 0
-    with _TemporaryStayAwake():
+    with temporary_measurement_guard():
         try:
             if include_screen_off and shutil.which("hyprctl"):
                 step_idx += 1
@@ -302,7 +273,7 @@ def run_keyboard_sweep(kbd: dict, settle_secs: int = 20, sample_secs: int = 30) 
     mx = kbd["max_brightness"]
     print(f"Keyboard Backlight Sweep ({dev}): testing off vs max (~{(2 * (settle_secs + sample_secs)) // 60}m {(2 * (settle_secs + sample_secs)) % 60}s)...", flush=True)
     results: dict[str, dict] = {}
-    with _TemporaryStayAwake():
+    with temporary_measurement_guard():
         try:
             for idx, (label, level) in enumerate((("off", 0), ("max", mx)), 1):
                 _set_brightness(dev, level)
@@ -328,6 +299,8 @@ def run_keyboard_sweep(kbd: dict, settle_secs: int = 20, sample_secs: int = 30) 
 
 
 def _has_idle_dim_plugin() -> bool:
+    if read_omarchy_watts_settings().get("idleDim") is True:
+        return True
     if not shutil.which("omarchy"):
         return False
     try:

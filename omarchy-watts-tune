@@ -5,6 +5,12 @@ SOURCE_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd -- "$(dirname -- "$SOURCE_PATH")" && pwd -P)"
 TOOLS="$SCRIPT_DIR/skills/battery-efficiency/scripts"
 
+# Match gum's palette to the currently active Omarchy theme when available.
+if command -v omarchy-restart-gum >/dev/null 2>&1; then
+  # shellcheck disable=SC1091
+  source omarchy-restart-gum 2>/dev/null || true
+fi
+
 if command -v omarchy-watts-tune >/dev/null 2>&1; then
   export OMARCHY_WATTS_CMD="omarchy-watts-tune"
 else

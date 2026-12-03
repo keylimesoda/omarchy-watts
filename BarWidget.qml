@@ -3,6 +3,7 @@ import QtQml
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -12,12 +13,43 @@ BarWidget {
     implicitHeight: vertical ? 65 : barSize
 
     readonly property color ink: bar ? bar.foreground : Color.foreground
+    readonly property var wattsService: bar && bar.shell ? bar.shell.serviceFor("omarchy-watts") : null
+    readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, "")
+
+    property bool popupOpen: false
     property var batteryPaths: []
     property real watts: -1
     property string powerState: ""
     property double lastGraphSample: 0
+
+    function close() { popupOpen = false }
+
     readonly property real chartCeiling: Math.max(20, Math.ceil(Math.max.apply(null,
         [0].concat(history.samples.map(p => p.w === null ? 0 : p.w))) / 10) * 10)
+
+    readonly property var windowStats: {
+        let minW = Infinity
+        let maxW = -Infinity
+        let sumW = 0
+        let count = 0
+        for (const p of history.samples) {
+            if (p.w === null || !isFinite(p.w)) continue
+            if (p.w < minW) minW = p.w
+            if (p.w > maxW) maxW = p.w
+            sumW += p.w
+            count += 1
+        }
+        if (count === 0) return null
+        return { min: minW, max: maxW, avg: sumW / count, count: count }
+    }
+
+    readonly property string autoDimDescription: {
+        if (!wattsService) return "Dim screen to 10% after 60s idle on battery"
+        if (!wattsService.hasBacklight) return "No internal backlight detected"
+        if (!wattsService.idleDimEnabled) return "Dim screen to " + wattsService.idleDimPercent + "% after " + wattsService.idleDimTimeout + "s idle on battery"
+        if (wattsService.onBattery) return "Active on battery (" + wattsService.idleDimTimeout + "s idle → " + wattsService.idleDimPercent + "%)"
+        return "Paused while plugged in (resumes on battery)"
+    }
 
     // In-memory history; no periodic disk writes.
     PersistentProperties {
@@ -194,6 +226,94 @@ BarWidget {
                 drawing = true
             }
             ctx.stroke()
+        }
+    }
+
+    MouseArea {
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        onClicked: {
+            if (root.bar) root.bar.hideTooltip(root)
+            root.popupOpen = !root.popupOpen
+        }
+        onEntered: {
+            if (!root.bar || root.popupOpen) return
+            const status = root.watts >= 0 ? I18n.formatNumber(root.watts, 1) + " W" : (root.powerState || "AC")
+            root.bar.showTooltip(root, status + " · Click for battery options")
+        }
+        onExited: if (root.bar) root.bar.hideTooltip(root)
+    }
+
+    PopupCard {
+        id: popup
+        anchorItem: root
+        bar: root.bar
+        owner: root
+        open: root.popupOpen
+        contentWidth: popup.fittedContentWidth(Style.space(300))
+        contentHeight: popup.fittedContentHeight(column.implicitHeight)
+
+        Column {
+            id: column
+            width: parent.width
+            spacing: Style.space(10)
+
+            Column {
+                width: parent.width
+                spacing: Style.space(2)
+
+                Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: root.watts >= 0
+                        ? I18n.formatNumber(root.watts, 1) + " W discharging"
+                        : root.powerState === "" ? "No battery sensor" : "Plugged in (" + root.powerState + ")"
+                    color: Commons.Color.foreground
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.title
+                    font.bold: true
+                }
+
+                Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: root.windowStats
+                        ? "2 min: " + I18n.formatNumber(root.windowStats.min, 1) + " – "
+                          + I18n.formatNumber(root.windowStats.max, 1) + " W  ·  avg "
+                          + I18n.formatNumber(root.windowStats.avg, 1) + " W"
+                        : "Unplug AC to track live discharge history"
+                    color: Commons.Color.foreground
+                    opacity: 0.7
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                }
+            }
+
+            PanelSeparator { width: parent.width }
+
+            Toggle {
+                width: parent.width
+                label: "Auto-dim on battery"
+                description: root.autoDimDescription
+                checked: root.wattsService ? root.wattsService.idleDimEnabled : false
+                enabled: root.wattsService ? root.wattsService.hasBacklight : false
+                onClicked: if (root.wattsService) root.wattsService.toggleIdleDim()
+            }
+
+            PanelSeparator { width: parent.width }
+
+            Button {
+                width: parent.width
+                text: "Open Battery Optimizer"
+                bordered: true
+                focusable: true
+                onClicked: {
+                    root.popupOpen = false
+                    Quickshell.execDetached(["omarchy-launch-tui", root.pluginDir + "/omarchy-watts-tune"])
+                }
+            }
         }
     }
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -332,6 +333,71 @@ def video_decode_info(home: Path | None = None) -> dict:
         "vainfo": vainfo_summary,
         "browser_flag_files": flag_files,
     }
+
+
+def read_omarchy_watts_settings(home: Path | None = None) -> dict:
+    """Read ~/.local/state/omarchy-watts/settings.json if present."""
+    base = home if home is not None else Path.home()
+    path = base / ".local/state/omarchy-watts/settings.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+@contextlib.contextmanager
+def temporary_measurement_guard(*, active: bool = True):
+    """Prevent lock/screensaver and idle-dimming from skewing hands-off battery sweeps.
+
+    Restores Stay Awake only if this guard enabled it (never disables a user's
+    existing Stay Awake), and temporarily pauses omarchy-watts's built-in
+    idle-dimmer in memory without modifying saved user settings.
+    """
+    if not active:
+        yield
+        return
+
+    stay_awake_activated = False
+    paused_watts_dim = False
+    state_file = Path.home() / ".local/state/omarchy/indicators/stay-awake"
+    if shutil.which("omarchy-toggle-idle") and not state_file.exists():
+        res = subprocess.run(
+            ["omarchy-toggle-idle", "stay-awake"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        stay_awake_activated = res.returncode == 0
+
+    if shutil.which("quickshell"):
+        res = subprocess.run(
+            ["quickshell", "ipc", "-p", "/usr/share/omarchy/shell", "call", "omarchy-watts", "setPaused", "true"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        paused_watts_dim = res.returncode == 0
+
+    try:
+        yield
+    finally:
+        if paused_watts_dim and shutil.which("quickshell"):
+            subprocess.run(
+                ["quickshell", "ipc", "-p", "/usr/share/omarchy/shell", "call", "omarchy-watts", "setPaused", "false"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        if stay_awake_activated and shutil.which("omarchy-toggle-idle"):
+            subprocess.run(
+                ["omarchy-toggle-idle", "allow-idle"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
 
 
 def inventory():

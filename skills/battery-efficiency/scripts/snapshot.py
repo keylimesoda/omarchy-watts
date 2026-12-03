@@ -25,7 +25,7 @@ from battery import (
     read_text,
     total_full_wh,
 )
-from platform_inventory import classify_panel, inventory
+from platform_inventory import classify_panel, inventory, read_omarchy_watts_settings
 
 
 def run_cmd(cmd: list[str], timeout: float = 5.0) -> str:
@@ -209,6 +209,9 @@ def omarchy_summary() -> dict:
     if shutil.which("systemctl"):
         units = run_cmd(["systemctl", "--user", "--no-pager", "--plain", "--type=service", "--state=running", "--no-legend"])
         out["running_user_services"] = [line.split()[0] for line in units.splitlines() if line.strip()]
+    watts_settings = read_omarchy_watts_settings()
+    if watts_settings:
+        out["watts_settings"] = watts_settings
     return out
 
 

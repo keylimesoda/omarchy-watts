@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -19,6 +20,351 @@ from snapshot import collect_snapshot
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+
+
+# Friendly app grouping for plain-English background drain checks.
+# Tuples: (match_prefixes_lowercase, friendly_name, category, plain_tip)
+_APP_RULES: list[tuple[tuple[str, ...], str, str, str]] = [
+    (
+        ("claude", "codex", "opencode", "agy", "antigravity", "gemini"),
+        "AI coding assistant",
+        "observer",
+        "Active during this scan — your quiet-desktop idle will be lower.",
+    ),
+    (
+        ("alacritty", "kitty", "ghostty", "foot", "wezterm", "tmux", "bash", "zsh", "fish"),
+        "Terminal",
+        "observer",
+        "Active during this scan — your quiet-desktop idle will be lower.",
+    ),
+    (
+        ("msedge", "edge"),
+        "Microsoft Edge",
+        "app",
+        "Check for animated tabs or turn on Sleeping Tabs in Edge settings.",
+    ),
+    (
+        ("chrome", "chromium", "google-chrome"),
+        "Chrome / Chromium",
+        "app",
+        "Check for busy tabs or turn on Memory Saver in browser settings.",
+    ),
+    (
+        ("brave",),
+        "Brave Browser",
+        "app",
+        "Check for busy tabs or turn on Memory Saver in Brave settings.",
+    ),
+    (
+        ("firefox", "web content", "isolated web co", "rdd process", "socket process", "zen-bin", "librewolf"),
+        "Firefox",
+        "app",
+        "Open about:processes in Firefox to spot a noisy tab or extension.",
+    ),
+    (
+        ("slack",),
+        "Slack",
+        "app",
+        "Chat apps can keep waking the CPU even when hidden — close when not needed on battery.",
+    ),
+    (
+        ("discord", "vesktop"),
+        "Discord",
+        "app",
+        "Voice/chat overlays and animated badges wake the CPU/GPU — disable hardware acceleration or close when idle.",
+    ),
+    (
+        ("spotify",),
+        "Spotify",
+        "app",
+        "Check whether Spotify is playing or animating in the background.",
+    ),
+    (
+        ("code", "cursor"),
+        "Code Editor",
+        "app",
+        "Background language servers or file watchers can keep CPU cores awake.",
+    ),
+    (
+        ("obsidian",),
+        "Obsidian",
+        "app",
+        "Community plugins or sync tasks can wake the CPU periodically.",
+    ),
+    (
+        ("signal-desktop", "telegram-deskto", "teams"),
+        "Messaging app",
+        "app",
+        "Background messaging apps can generate frequent wakeups on battery.",
+    ),
+    (
+        ("electron",),
+        "Electron app",
+        "app",
+        "Electron apps often keep background timers active even when minimized.",
+    ),
+    (
+        ("quickshell", "qs", "waybar"),
+        "Desktop bar / widgets",
+        "app",
+        "An animated bar widget or plugin may be redrawing continuously — test under 'Desktop effects & bar plugins'.",
+    ),
+    (
+        ("hyprland",),
+        "Desktop compositor",
+        "app",
+        "High compositor CPU usually mirrors an animated window or bar widget redrawing frequently.",
+    ),
+    (
+        ("pipewire", "wireplumber", "pulseaudio"),
+        "Audio service",
+        "app",
+        "Usually active when a browser tab or app is holding an audio stream open.",
+    ),
+    (
+        ("dockerd", "containerd", "podman"),
+        "Containers (Docker/Podman)",
+        "app",
+        "Pause or stop idle containers when working on battery.",
+    ),
+    (
+        ("syncthing",),
+        "Syncthing",
+        "app",
+        "Background file syncing wakes the CPU, SSD, and Wi-Fi periodically.",
+    ),
+    (
+        ("voxtype",),
+        "Voxtype dictation",
+        "app",
+        "Background voice-dictation service.",
+    ),
+    (
+        ("easyeffects",),
+        "EasyEffects audio",
+        "app",
+        "Real-time audio DSP adds steady CPU draw while audio is active.",
+    ),
+]
+
+_KERNEL_OR_SELF_PREFIXES = (
+    "python",
+    "kworker",
+    "ksoftirqd",
+    "rcu_",
+    "migration",
+    "irq/",
+    "kswapd",
+    "jbd2",
+    "watchdog",
+    "cpuhp",
+    "systemd-journal",
+)
+
+# Curated optional user services that can safely be paused if unused.
+OPTIONAL_USER_SERVICES: dict[str, tuple[str, str]] = {
+    "voxtype.service": ("Voice dictation (Voxtype)", "Keeps a dictation service running in the background."),
+    "easyeffects.service": ("EasyEffects audio processing", "Runs live audio DSP effects whenever sound is active."),
+    "syncthing.service": ("Syncthing file sync", "Periodically scans folders and syncs over Wi-Fi."),
+    "tracker-miner-fs-3.service": ("Desktop file indexer", "Indexes files in the background (CPU + SSD wakeups)."),
+    "localsearch-3.service": ("Desktop file indexer", "Indexes files in the background (CPU + SSD wakeups)."),
+    "baloo_file.service": ("KDE file indexer (Baloo)", "Indexes files in the background (CPU + SSD wakeups)."),
+    "dropbox.service": ("Dropbox sync", "Runs background cloud sync checks over Wi-Fi."),
+    "onedrive.service": ("OneDrive sync", "Runs background cloud sync checks over Wi-Fi."),
+    "nextcloud.service": ("Nextcloud sync", "Runs background cloud sync checks over Wi-Fi."),
+    "ollama.service": ("Local AI server (Ollama)", "Keeps a local model server running in the background."),
+    "kdeconnectd.service": ("KDE Connect", "Keeps LAN discovery and phone sync active."),
+}
+
+
+def _classify_process(comm: str) -> tuple[str, str, str] | None:
+    """Return (friendly_name, category, tip) or None if process should be ignored."""
+    raw = (comm or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if any(low.startswith(p) for p in _KERNEL_OR_SELF_PREFIXES):
+        return None
+    for prefixes, name, category, tip in _APP_RULES:
+        if any(low == p or low.startswith(p) for p in prefixes):
+            return (name, category, tip)
+    return (raw, "app", "Unexpected background CPU activity — check if it needs to stay open on battery.")
+
+
+def _max_monitor_refresh_hz(pi: dict) -> float | None:
+    mon_cmd = pi.get("monitors")
+    stdout = mon_cmd.get("stdout", "") if isinstance(mon_cmd, dict) else ""
+    if not stdout.strip():
+        return None
+    try:
+        monitors = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    rates = [
+        float(m["refreshRate"])
+        for m in monitors
+        if isinstance(m, dict) and isinstance(m.get("refreshRate"), (int, float))
+    ]
+    return max(rates) if rates else None
+
+
+def estimate_idle_target(snap: dict) -> dict:
+    """Estimate a realistic, motivating idle wattage target zone for this laptop's hardware class."""
+    hw = snap.get("hardware") or {}
+    pi = snap.get("platform_inventory") or {}
+    disp = snap.get("display") or {}
+    sampling = snap.get("sampling") or {}
+    gpu_power = pi.get("gpu_power") or {}
+
+    cpu = str(hw.get("cpu") or "")
+    cpu_low = cpu.lower()
+    hybrid_gpu = bool(gpu_power.get("hybrid_gpu"))
+    panel_type = (disp.get("panel_classification") or {}).get("panel_type", "unknown")
+
+    is_workstation_cpu = bool(
+        re.search(r"\b(i[579]-\d{4,5}h[xk]?|ultra\s+x?[579]\s+\d{3}hx|ryzen\s+[579]\s+\d{4}hx)\b", cpu_low)
+    )
+    is_modern_ulp = bool(
+        "apple" in cpu_low
+        or "core(tm) ultra" in cpu_low
+        or "core ultra" in cpu_low
+        or "ryzen ai" in cpu_low
+        or re.search(r"\bultra\s+x?[579]\s+[123]\d{2}[uvh]?\b", cpu_low)
+    )
+    is_ultrabook_cpu = bool(
+        re.search(r"\b(i[357]-\d{4,5}[upg]\d?|ryzen\s+[357]\s+\d{4}[u])\b", cpu_low)
+        or "11th gen" in cpu_low
+        or "12th gen" in cpu_low
+        or "13th gen" in cpu_low
+    )
+
+    notes: list[str] = []
+    if hybrid_gpu or is_workstation_cpu:
+        hw_class = "performance-laptop"
+        class_label = "Dedicated-GPU laptop" if hybrid_gpu else "Performance laptop"
+        low_w, high_w = 4.5, 7.0
+        if hybrid_gpu:
+            notes.append("Assumes dedicated GPU stays asleep on battery")
+    elif is_modern_ulp:
+        hw_class = "modern-ultrabook"
+        class_label = "Modern ultra-efficient laptop"
+        low_w, high_w = 2.5, 4.0
+    elif is_ultrabook_cpu:
+        hw_class = "ultrabook"
+        class_label = "Ultrabook"
+        low_w, high_w = 3.0, 4.5
+    else:
+        hw_class = "standard-laptop"
+        class_label = "Linux laptop"
+        low_w, high_w = 3.5, 5.5
+
+    refresh_hz = _max_monitor_refresh_hz(pi)
+    if refresh_hz is not None and refresh_hz >= 110.0:
+        high_w = round(high_w + 0.5, 1)
+        notes.append(f"{int(round(refresh_hz))} Hz display adds ~0.5 W")
+    if panel_type == "oled":
+        notes.append("Dark themes help OLED hit the lower end of this range")
+
+    states = sampling.get("states") or []
+    on_battery = "Discharging" in states
+    watts = sampling.get("watts_median")
+
+    score_pct: int | None = None
+    tier: str | None = None
+    status_line = f"Target for your {class_label}: {low_w:.1f}–{high_w:.1f} W idle on battery"
+    gap_to_low: float | None = None
+    gap_to_high: float | None = None
+
+    if on_battery and isinstance(watts, (int, float)):
+        w = float(watts)
+        gap_to_low = round(max(0.0, w - low_w), 2)
+        gap_to_high = round(max(0.0, w - high_w), 2)
+        if w <= low_w:
+            score_pct = 100
+            tier = "target-crushed"
+            status_line = f"Hardware floor reached! ({w:.1f} W)"
+        elif w <= high_w:
+            span = max(0.1, high_w - low_w)
+            score_pct = min(99, max(85, round(85 + 14 * (high_w - w) / span)))
+            tier = "in-target"
+            status_line = f"In the zone ({gap_to_low:.1f} W from your {low_w:.1f} W floor)"
+        elif w <= high_w + 2.5:
+            score_pct = min(84, max(55, round(84 - 29 * (w - high_w) / 2.5)))
+            tier = "close"
+            status_line = f"{gap_to_high:.1f} W from the target zone"
+        else:
+            score_pct = max(10, round(54 - (w - (high_w + 2.5)) * 6))
+            tier = "high"
+            status_line = f"{gap_to_high:.1f} W above target — room to save!"
+
+    return {
+        "hardware_class": hw_class,
+        "class_label": class_label,
+        "target_low_w": low_w,
+        "target_high_w": high_w,
+        "score_pct": score_pct,
+        "tier": tier,
+        "gap_to_low_w": gap_to_low,
+        "gap_to_high_w": gap_to_high,
+        "status_line": status_line,
+        "notes": notes,
+    }
+
+
+def analyze_background_drains(snap: dict) -> dict:
+    """Group busy background apps & optional user services into plain-English findings."""
+    top_cpu = (snap.get("sampling") or {}).get("top_cpu") or []
+    running_units = (snap.get("omarchy") or {}).get("running_user_services") or []
+
+    grouped: dict[tuple[str, str], dict] = {}
+    for proc in top_cpu:
+        if not isinstance(proc, dict):
+            continue
+        pct = float(proc.get("cpu_pct_of_one_core") or 0.0)
+        if pct < 0.5:
+            continue
+        classified = _classify_process(str(proc.get("comm") or ""))
+        if classified is None:
+            continue
+        name, category, tip = classified
+        key = (category, name)
+        entry = grouped.setdefault(
+            key,
+            {"name": name, "category": category, "cpu_pct": 0.0, "tip": tip, "processes": 0},
+        )
+        entry["cpu_pct"] = round(entry["cpu_pct"] + pct, 1)
+        entry["processes"] += 1
+
+    busy_apps = sorted(
+        (
+            v
+            for v in grouped.values()
+            if v["category"] == "app"
+            and v["cpu_pct"] >= (10.0 if v["name"] == "Desktop compositor" else 5.0)
+        ),
+        key=lambda x: x["cpu_pct"],
+        reverse=True,
+    )[:4]
+
+    observer_apps = sorted(
+        (v for v in grouped.values() if v["category"] == "observer" and v["cpu_pct"] >= 6.0),
+        key=lambda x: x["cpu_pct"],
+        reverse=True,
+    )[:2]
+
+    optional_services: list[dict] = []
+    seen_units: set[str] = set()
+    for unit in running_units:
+        if unit in OPTIONAL_USER_SERVICES and unit not in seen_units:
+            seen_units.add(unit)
+            fname, why = OPTIONAL_USER_SERVICES[unit]
+            optional_services.append({"unit": unit, "name": fname, "why": why})
+
+    return {
+        "busy_apps": busy_apps,
+        "observer_apps": observer_apps,
+        "optional_services": optional_services,
+    }
 
 
 def _load_audit_themes():
@@ -143,8 +489,10 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
     elif idle_cfg:
         add("omarchy-idle", "PASS", "Omarchy idle timers look efficient", f"screensaver={screensaver}s, lock={lock_secs}s.")
 
-    # 4. Pre-lock idle-dim Omarchy service plugin
+    # 4. Pre-lock idle-dim (built into omarchy-watts OR standalone *.idle-dim service)
     user_plugins = omarchy.get("user_plugins") or []
+    watts_settings = omarchy.get("watts_settings") or {}
+    builtin_idle_dim = watts_settings.get("idleDim") is True
     idle_dim_plugin = next(
         (
             p.get("id")
@@ -155,14 +503,21 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
         None,
     )
     has_backlight = bool(disp.get("backlights"))
-    if has_backlight and not idle_dim_plugin:
+    if has_backlight and not builtin_idle_dim and not idle_dim_plugin:
         add(
             "idle-dim-service",
             "QUICK_WIN",
-            "No pre-lock backlight dimmer enabled (local.idle-dim)",
-            "Dimming the panel to 10% after 60s idle (respecting media/Stay Awake) saves substantial display watts between pauses.",
+            "Battery-only screen auto-dim is OFF",
+            "Dimming your screen to 10% after 60s idle on battery (pausing automatically on AC) saves substantial display watts during pauses. Toggle anytime from the Watts bar widget.",
             recipe="idle-dim-service",
             est_impact="1.0–3.0 W during pauses",
+        )
+    elif builtin_idle_dim:
+        add(
+            "idle-dim-service",
+            "PASS",
+            "Battery-only screen auto-dim (omarchy-watts) is ON",
+            "Dims internal backlight after idle on battery; pauses automatically on AC.",
         )
     elif idle_dim_plugin:
         add("idle-dim-service", "PASS", f"Pre-lock idle dimming ({idle_dim_plugin}) is enabled", "Auto-dims internal backlight after idle.")
@@ -336,16 +691,40 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
             tool="audit-visuals.py",
         )
 
-    # 15. Unexplained high draw -> deep audit escalation
-    quick_wins = [f for f in findings if f["severity"] == "QUICK_WIN"]
-    if on_battery and watts is not None and watts >= 8.0:
+    # 15. Background app & optional user service drain checks
+    bg_drains = analyze_background_drains(snap)
+    if bg_drains["busy_apps"]:
+        top_app = bg_drains["busy_apps"][0]
+        others = [a["name"] for a in bg_drains["busy_apps"][1:3]]
+        also = f" (also active: {', '.join(others)})" if others else ""
+        add(
+            "busy-background-apps",
+            "ADVISORY",
+            f"Background app activity: {top_app['name']} ({top_app['cpu_pct']:.0f}% of a core){also}",
+            top_app["tip"],
+            est_impact="0.5–3.0 W",
+        )
+    if bg_drains["optional_services"]:
+        svc_names = ", ".join(s["name"] for s in bg_drains["optional_services"][:3])
+        add(
+            "optional-background-services",
+            "ADVISORY",
+            f"Optional background service(s) running: {svc_names}",
+            "If you don't use these on battery, pausing them removes background wakeups (reversible anytime).",
+            est_impact="0.2–1.5 W",
+        )
+
+    # 16. Hardware-class idle target & deep audit escalation
+    idle_target = estimate_idle_target(snap)
+    audit_threshold = round(idle_target["target_high_w"] + 2.5, 1)
+    if on_battery and watts is not None and watts >= audit_threshold:
         est_h = hours_at_watts(full_wh, watts)
         est_txt = f"; ~{est_h:.1f} h" if est_h is not None else ""
         add(
             "deep-audit-recommended",
             "NEEDS_AUDIT",
-            f"Live discharge is elevated ({watts:.2f} W{est_txt})",
-            "After applying any safe Quick Wins, run workspace A/B isolation (and optional turbostat/powertop/GPU residency) to pinpoint remaining draw.",
+            f"Live draw ({watts:.2f} W{est_txt}) is above your {idle_target['class_label']} target ({idle_target['target_low_w']:.1f}–{idle_target['target_high_w']:.1f} W)",
+            "After applying any safe Quick Wins, check busy background apps or run workspace isolation to pinpoint remaining draw.",
             tool="audit-phases.py",
         )
 
@@ -358,8 +737,10 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
         "omarchy-idle": 4,
         "idle-dim-service": 5,
         "nvme-runtime-pm": 6,
-        "display-brightness": 7,
-        "omarchy-theme": 8,
+        "busy-background-apps": 7,
+        "optional-background-services": 8,
+        "display-brightness": 9,
+        "omarchy-theme": 10,
     }
     findings.sort(key=lambda f: (order.get(f["severity"], 9), impact_rank.get(f["id"], 50), f["id"]))
     quick_wins = [f for f in findings if f["severity"] == "QUICK_WIN"]
@@ -375,6 +756,8 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
             "watts_median": watts,
             "full_wh": full_wh,
             "est_hours": hours_at_watts(full_wh, watts),
+            "idle_target": idle_target,
+            "background_drains": bg_drains,
             "counts": {
                 sev: sum(1 for f in findings if f["severity"] == sev)
                 for sev in ("QUICK_WIN", "ADVISORY", "NEEDS_AUDIT", "PASS")
@@ -420,6 +803,13 @@ def format_share_card(snap: dict, analysis: dict, theme_report: dict | None = No
         draw_str = "On AC power (unplug to record discharge W)"
     else:
         draw_str = "N/A"
+    target = s.get("idle_target") or {}
+    target_str = (
+        f"{target['target_low_w']:.1f}–{target['target_high_w']:.1f} W ({target['class_label']})"
+        + (f" · Score {target['score_pct']}/100" if target.get("score_pct") is not None else "")
+        if target
+        else "N/A"
+    )
     active_theme = ((theme_report or {}).get("discovered") or {}).get("active_theme") or "unknown"
     lines = [
         f"### Omarchy Battery Efficiency Card — {s['laptop']}",
@@ -433,6 +823,7 @@ def format_share_card(snap: dict, analysis: dict, theme_report: dict | None = No
         f"| **Battery** | {bat_str} |",
         f"| **Active Theme** | `{active_theme}` |",
         f"| **Measured Draw** | {draw_str} |",
+        f"| **Hardware Target** | {target_str} |",
         "",
         "**Open Findings:**",
     ]
@@ -469,8 +860,13 @@ def format_human(analysis: dict, *, in_wizard: bool = False) -> str:
     else:
         lines.append("Power: Plugged into AC (unplug to measure live watts)")
 
+    target = s.get("idle_target") or {}
+    if target:
+        score_txt = f"  |  Efficiency Score: {target['score_pct']}/100" if target.get("score_pct") is not None else ""
+        lines.append(f"Goal:  {target['target_low_w']:.1f}–{target['target_high_w']:.1f} W ({target['class_label']}){score_txt}")
+
     lines.append(
-        f"Score: {counts['QUICK_WIN']} Quick Win(s) · {counts['ADVISORY'] + counts['NEEDS_AUDIT']} Advisory/Audit · {counts['PASS']} Healthy"
+        f"Check: {counts['QUICK_WIN']} Quick Win(s) · {counts['ADVISORY'] + counts['NEEDS_AUDIT']} Advisory/Audit · {counts['PASS']} Healthy"
     )
 
     quick_wins = [f for f in analysis["findings"] if f["severity"] == "QUICK_WIN"]

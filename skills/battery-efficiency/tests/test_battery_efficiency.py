@@ -707,6 +707,129 @@ class DoctorAndTuneTests(unittest.TestCase):
         self.assertIn("Background activity", bg_drain["headline"])
         self.assertEqual(bg_drain["actions"][0][0], "visuals_plugins")
 
+    def test_hardware_idle_target_background_drains_and_builtin_idle_dim(self):
+        import wizard
+
+        # 1. Modern Panther Lake / Core Ultra OLED (2.5-4.0W, +0.5W high ceiling for 120Hz)
+        ptl_snap = {
+            "hardware": {"vendor": "LENOVO", "product": "ThinkPad X1 Carbon Gen 14", "cpu": "Intel(R) Core(TM) Ultra X7 358H"},
+            "sampling": {"states": ["Discharging"], "watts_median": 3.2},
+            "display": {"panel_classification": {"panel_type": "oled"}},
+            "platform_inventory": {
+                "gpu_power": {"hybrid_gpu": False},
+                "monitors": {"stdout": json.dumps([{"name": "eDP-1", "refreshRate": 120.0}])},
+            },
+        }
+        tgt = doctor.estimate_idle_target(ptl_snap)
+        self.assertEqual(tgt["hardware_class"], "modern-ultrabook")
+        self.assertEqual(tgt["target_low_w"], 2.5)
+        self.assertEqual(tgt["target_high_w"], 4.5)  # 4.0 + 0.5 for 120 Hz
+        self.assertEqual(tgt["tier"], "in-target")
+        self.assertGreaterEqual(tgt["score_pct"], 85)
+
+        # Prior-gen ThinkPad X1 Nano (11th Gen i5-1130G7) hitting hardware floor
+        nano_snap = {
+            "hardware": {"vendor": "LENOVO", "product": "ThinkPad X1 Nano Gen 1", "cpu": "11th Gen Intel(R) Core(TM) i5-1130G7"},
+            "sampling": {"states": ["Discharging"], "watts_median": 2.9},
+            "display": {"panel_classification": {"panel_type": "ips"}},
+            "platform_inventory": {"gpu_power": {"hybrid_gpu": False}},
+        }
+        nano_tgt = doctor.estimate_idle_target(nano_snap)
+        self.assertEqual(nano_tgt["hardware_class"], "ultrabook")
+        self.assertEqual(nano_tgt["tier"], "target-crushed")
+        self.assertEqual(nano_tgt["score_pct"], 100)
+
+        # Dedicated-GPU laptop on AC power (no score yet, shows target range)
+        dgpu_snap = {
+            "hardware": {"cpu": "AMD Ryzen 9 7945HX"},
+            "sampling": {"states": ["Charging"], "watts_median": None},
+            "platform_inventory": {"gpu_power": {"hybrid_gpu": True}},
+        }
+        dgpu_tgt = doctor.estimate_idle_target(dgpu_snap)
+        self.assertEqual(dgpu_tgt["hardware_class"], "performance-laptop")
+        self.assertIsNone(dgpu_tgt["score_pct"])
+        self.assertEqual((dgpu_tgt["target_low_w"], dgpu_tgt["target_high_w"]), (4.5, 7.0))
+
+        # 2. Background app aggregation, observer separation, and optional user services
+        bg_snap = {
+            "sampling": {
+                "top_cpu": [
+                    {"cpu_pct_of_one_core": 8.0, "pid": 100, "comm": "msedge"},
+                    {"cpu_pct_of_one_core": 6.5, "pid": 101, "comm": "msedge"},
+                    {"cpu_pct_of_one_core": 12.0, "pid": 102, "comm": "claude"},
+                    {"cpu_pct_of_one_core": 9.0, "pid": 103, "comm": "python3"},
+                    {"cpu_pct_of_one_core": 7.0, "pid": 104, "comm": "kworker/u16:2"},
+                ]
+            },
+            "omarchy": {
+                "running_user_services": [
+                    "pipewire.service",
+                    "omarchy-shell.service",
+                    "voxtype.service",
+                    "syncthing.service",
+                ]
+            },
+        }
+        bg = doctor.analyze_background_drains(bg_snap)
+        self.assertEqual(len(bg["busy_apps"]), 1)
+        self.assertEqual(bg["busy_apps"][0]["name"], "Microsoft Edge")
+        self.assertAlmostEqual(bg["busy_apps"][0]["cpu_pct"], 14.5, places=1)
+        self.assertEqual(len(bg["observer_apps"]), 1)
+        self.assertEqual(bg["observer_apps"][0]["name"], "AI coding assistant")
+        self.assertEqual([s["unit"] for s in bg["optional_services"]], ["voxtype.service", "syncthing.service"])
+
+        # Wizard gauge & background actions render cleanly
+        gauge = wizard.format_target_gauge(tgt)
+        self.assertTrue(any("/100" in ln for ln in gauge))
+        bg_actions = wizard.build_background_actions(bg)
+        self.assertEqual(bg_actions[0][0], "disable_svc:voxtype.service")
+        self.assertEqual(bg_actions[1][0], "disable_svc:syncthing.service")
+
+        # 3. Doctor recognizes omarchy-watts built-in idleDim setting as PASS
+        builtin_snap = {
+            "hardware": {"vendor": "LENOVO", "product": "X1", "cpu": "11th Gen Intel(R) Core(TM) i5-1130G7"},
+            "batteries": [{"name": "BAT0", "full_wh": 50.0}],
+            "sampling": {
+                "states": ["Discharging"],
+                "watts_median": 4.2,
+                "total_full_wh": 50.0,
+                "top_cpu": bg_snap["sampling"]["top_cpu"],
+            },
+            "display": {"backlights": [{"device": "intel_backlight", "pct": 30.0}], "keyboard_backlights": []},
+            "power_policies": {"wifi_power_save": {"wlan0": "Power save: on"}, "nvme": [], "powerprofilesctl": "power-saver"},
+            "omarchy": {
+                "idle": {"screensaver": 0, "lock": 180},
+                "user_plugins": [{"id": "omarchy-watts", "enabled": True, "kinds": ["service", "bar-widget"]}],
+                "watts_settings": {"idleDim": True, "idleDimTimeout": 60, "idleDimPercent": 10},
+                "running_user_services": bg_snap["omarchy"]["running_user_services"],
+            },
+            "platform_inventory": {"hyprland_options": {}, "gpu_power": {"hybrid_gpu": False, "active_dgpus": []}, "power_services": {"stdout": ""}},
+        }
+        report = doctor.analyze_report(builtin_snap)
+        by_id = {f["id"]: f for f in report["findings"]}
+        self.assertEqual(by_id["idle-dim-service"]["severity"], "PASS")
+        self.assertIn("omarchy-watts", by_id["idle-dim-service"]["title"])
+        self.assertIn("busy-background-apps", by_id)
+        self.assertIn("optional-background-services", by_id)
+
+        # 4. tune.py enables built-in omarchy-watts settings.json cleanly & reverts it without touching local.idle-dim
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            state_dir = Path(tmp) / "state"
+            (home / ".config/omarchy/plugins/omarchy-watts").mkdir(parents=True)
+            (home / ".config/omarchy/plugins/omarchy-watts/Service.qml").write_text("import QtQuick\nItem {}\n")
+            ctx = tune.TuneContext(root=Path(tmp) / "root", home=home, state_dir=state_dir, run_system_cmds=False)
+            res = tune.apply_recipe(ctx, "idle-dim-service")
+            self.assertEqual(res["status"], "applied")
+            settings_file = state_dir / "settings.json"
+            self.assertTrue(settings_file.is_file())
+            self.assertTrue(json.loads(settings_file.read_text())["idleDim"])
+            self.assertFalse((home / ".config/omarchy/plugins/local.idle-dim").exists())
+
+            rev = tune.revert_recipe(ctx, "idle-dim-service")
+            self.assertEqual(rev["status"], "reverted")
+            self.assertFalse(settings_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

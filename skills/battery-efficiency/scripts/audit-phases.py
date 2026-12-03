@@ -17,6 +17,7 @@ import subprocess
 import time
 from pathlib import Path
 from battery import battery_watts_sample, discover_system_batteries
+from platform_inventory import temporary_measurement_guard
 
 
 def read_watts(bats: list[Path]) -> float | None:
@@ -98,12 +99,6 @@ def main() -> None:
     bats = discover_system_batteries()
     hz = os.sysconf("SC_CLK_TCK")
     records: list[dict] = []
-    stay_awake_activated = False
-    if not args.quiet:
-        state_file = Path.home() / ".local/state/omarchy/indicators/stay-awake"
-        if shutil.which("omarchy-toggle-idle") and not state_file.exists():
-            res = subprocess.run(["omarchy-toggle-idle", "stay-awake"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            stay_awake_activated = res.returncode == 0
 
     def measure(phase: str, seconds: int) -> None:
         if seconds <= 0:
@@ -160,7 +155,7 @@ def main() -> None:
             flush=True,
         )
 
-    try:
+    with temporary_measurement_guard(active=not args.quiet):
         for repeat in range(args.repeats):
             measure("current windows", args.active_secs)
 
@@ -181,9 +176,6 @@ def main() -> None:
                     if active_workspace() == target:
                         switch_workspace(old_ws)
                 measure("restored windows", args.restored_secs)
-    finally:
-        if stay_awake_activated and shutil.which("omarchy-toggle-idle"):
-            subprocess.run(["omarchy-toggle-idle", "allow-idle"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     print(f"Saved phase results to {out / 'phases.json'}", flush=True)
 

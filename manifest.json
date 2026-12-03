@@ -2,17 +2,19 @@
   "schemaVersion": 1,
   "id": "omarchy-watts",
   "name": "Watts",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "keylimesoda",
   "license": "MIT",
-  "description": "Live battery discharge watts and an always-visible two-minute sparkline. Reads sysfs directly without recurring subprocesses.",
-  "kinds": ["bar-widget"],
+  "description": "Live battery discharge watts, always-visible two-minute sparkline, and optional battery-only idle dimming toggle in a dropdown menu.",
+  "kinds": ["service", "bar-widget"],
+  "keepLoaded": true,
   "entryPoints": {
+    "service": "Service.qml",
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
     "displayName": "Watts",
-    "description": "Live battery draw with a persistent bar sparkline",
+    "description": "Live battery draw with sparkline and dropdown menu for battery auto-dim and optimizer",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right"

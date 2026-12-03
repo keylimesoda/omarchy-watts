@@ -122,11 +122,11 @@ sudo sysctl -w kernel.nmi_watchdog=1
 
 ---
 
-## 4. Omarchy Display & Idle Strategy (Including Generalized `idle-dim` Service)
+## 4. Omarchy Display & Idle Strategy (Including Battery-Only Auto-Dim)
 
 Animated screensavers keep the GPU and display awake during pauses. The highest-impact idle setup is usually:
 1. **Disable screensaver** (`idle.screensaver: 0`)
-2. **Dim backlight after 60 s idle** (restoring brightness on activity, respecting Wayland idle inhibitors and Omarchy Stay Awake)
+2. **Dim backlight after 60 s idle on battery** (restoring brightness immediately on activity or when plugged into AC, respecting Wayland media/video inhibitors even while Stay Awake is active)
 3. **Lock after 180 s (3 min)** — Omarchy's lock screen blanks the display 5 s later.
 
 ### Update `~/.config/omarchy/shell.json`
@@ -139,11 +139,11 @@ Back up `~/.config/omarchy/shell.json` first, then set under `"idle"`:
 ```
 (`omarchy-shell` hot-reloads `shell.json` on save.)
 
-### Optional: Generalized `idle-dim` Omarchy Service Plugin
+### Battery-Only Auto-Dim (Built into `omarchy-watts` or Standalone)
 
-Omarchy does not currently ship a built-in pre-lock dim timer. If the user wants 60-second idle dimming, create a user service plugin at `~/.config/omarchy/plugins/<user>.idle-dim/` that **auto-detects the laptop's backlight device** (`intel_backlight`, `amdgpu_bl0`, `nvidia_0`, etc.) instead of hardcoding `intel_backlight`.
+If the `omarchy-watts` plugin is installed, click the **Watts widget** in the Omarchy bar and flip **Auto-dim on battery** (or run `omarchy-watts-tune tune apply idle-dim-service`). It auto-detects any internal backlight, only dims on battery (`UPower.onBattery`), pauses/restores cleanly on AC, and still dims when Stay Awake is on while respecting fullscreen video/call inhibitors.
 
-Requires `brightnessctl` (`command -v brightnessctl`).
+If the user is not using the `omarchy-watts` bar plugin and wants a standalone service at `~/.config/omarchy/plugins/local.idle-dim/`, use `UPower.onBattery` and auto-detect `/sys/class/backlight/*` (requires `brightnessctl`):
 
 **`~/.config/omarchy/plugins/local.idle-dim/manifest.json`:**
 ```json
@@ -153,7 +153,7 @@ Requires `brightnessctl` (`command -v brightnessctl`).
   "name": "Idle dimming",
   "version": "1.0.0",
   "author": "local",
-  "description": "Dim the internal backlight after 60 seconds idle and restore it on activity, respecting idle inhibitors and Stay Awake.",
+  "description": "Dim the internal backlight after 60 seconds idle on battery and restore it on activity or AC power.",
   "kinds": ["service"],
   "entryPoints": {
     "service": "Service.qml"
@@ -166,22 +166,21 @@ Requires `brightnessctl` (`command -v brightnessctl`).
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Services.UPower
 import Quickshell.Wayland
 
 Item {
     id: root
     property var shell: null
     property string device: ""
-    readonly property string indicators: Quickshell.env("HOME") + "/.local/state/omarchy/indicators"
-    property bool checked: false
-    property bool stayAwake: false
     property bool dimmed: false
     property int savedBrightness: 0
     property int dimBrightness: 0
     property string operation: ""
     property bool failed: false
-    readonly property bool dimmingEnabled: device !== "" && checked && !stayAwake
-    readonly property bool wantDim: dimmingEnabled && (idle.isIdle || previewTimer.running)
+    readonly property bool onBattery: !!UPower.onBattery
+    readonly property bool dimmingEnabled: device !== "" && onBattery
+    readonly property bool wantDim: (dimmingEnabled && idle.isIdle) || (device !== "" && previewTimer.running)
     onWantDimChanged: { failed = false; reconcile() }
 
     // Discover the first available internal backlight device once at startup.
@@ -197,7 +196,6 @@ Item {
             waitForEnd: true
             onStreamFinished: {
                 root.device = String(text || "").trim()
-                if (root.device !== "") probe.running = true
             }
         }
     }
@@ -260,25 +258,6 @@ Item {
         respectInhibitors: true
     }
 
-    // Watch Omarchy's Stay Awake indicator directory without polling.
-    FileView {
-        id: indicatorWatcher
-        path: root.indicators
-        watchChanges: true
-        printErrors: false
-        onFileChanged: if (!probe.running) probe.running = true
-    }
-
-    Process {
-        id: probe
-        command: ["test", "-f", root.indicators + "/stay-awake"]
-        onExited: function(code) {
-            root.stayAwake = code === 0
-            root.checked = true
-            indicatorWatcher.reload()
-        }
-    }
-
     Timer { id: previewTimer; interval: 3000; onRunningChanged: Qt.callLater(root.reconcile) }
 
     IpcHandler {
@@ -286,6 +265,7 @@ Item {
         function status(): string {
             return JSON.stringify({
                 device: root.device,
+                onBattery: root.onBattery,
                 enabled: root.dimmingEnabled,
                 timeout: idle.timeout,
                 dimmed: root.dimmed,

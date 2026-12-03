@@ -22,7 +22,7 @@ import tomllib
 from pathlib import Path
 
 from battery import battery_metadata, battery_watts_sample, discover_system_batteries, hours_gained, total_full_wh
-from platform_inventory import classify_panel
+from platform_inventory import classify_panel, temporary_measurement_guard
 
 
 HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6})(?:[0-9a-fA-F]{2})?$")
@@ -320,41 +320,35 @@ def measure_live_themes(
     )
     prev_sigterm = signal.signal(signal.SIGTERM, handle_sig)
     results: list[dict] = []
-    stay_awake_activated = False
-    state_file = Path.home() / ".local/state/omarchy/indicators/stay-awake"
-    if shutil.which("omarchy-toggle-idle") and not state_file.exists():
-        res = subprocess.run(["omarchy-toggle-idle", "stay-awake"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        stay_awake_activated = res.returncode == 0
-    try:
-        # A -> B -> A sequence checks for drift and ensures exact restoration.
-        for idx, (label, theme_name) in enumerate((("baseline_a", theme_a), ("candidate_b", theme_b), ("verify_a", theme_a)), 1):
-            if not _set_omarchy_theme(theme_name):
-                raise RuntimeError(f"Failed to switch Omarchy theme to '{theme_name}'.")
-            print(f"[Step {idx}/3 · {label}] Switched to '{theme_name}'. Settling {settle_secs}s...", flush=True)
-            time.sleep(settle_secs)
-            samples: list[float] = []
-            deadline = time.monotonic() + sample_secs
-            while time.monotonic() < deadline:
-                s, w = battery_watts_sample(bats)
-                if s == "Discharging" and w is not None:
-                    samples.append(w)
-                time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
-            med = round(statistics.median(samples), 2) if samples else None
-            results.append(
-                {
-                    "phase": label,
-                    "theme": theme_name,
-                    "samples": len(samples),
-                    "watts_median": med,
-                }
-            )
-            print(f"[Step {idx}/3 · {label}] '{theme_name}': median={med} W ({len(samples)} samples)", flush=True)
-    finally:
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        if restore_target:
-            _set_omarchy_theme(restore_target)
-        if stay_awake_activated and shutil.which("omarchy-toggle-idle"):
-            subprocess.run(["omarchy-toggle-idle", "allow-idle"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with temporary_measurement_guard():
+        try:
+            # A -> B -> A sequence checks for drift and ensures exact restoration.
+            for idx, (label, theme_name) in enumerate((("baseline_a", theme_a), ("candidate_b", theme_b), ("verify_a", theme_a)), 1):
+                if not _set_omarchy_theme(theme_name):
+                    raise RuntimeError(f"Failed to switch Omarchy theme to '{theme_name}'.")
+                print(f"[Step {idx}/3 · {label}] Switched to '{theme_name}'. Settling {settle_secs}s...", flush=True)
+                time.sleep(settle_secs)
+                samples: list[float] = []
+                deadline = time.monotonic() + sample_secs
+                while time.monotonic() < deadline:
+                    s, w = battery_watts_sample(bats)
+                    if s == "Discharging" and w is not None:
+                        samples.append(w)
+                    time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+                med = round(statistics.median(samples), 2) if samples else None
+                results.append(
+                    {
+                        "phase": label,
+                        "theme": theme_name,
+                        "samples": len(samples),
+                        "watts_median": med,
+                    }
+                )
+                print(f"[Step {idx}/3 · {label}] '{theme_name}': median={med} W ({len(samples)} samples)", flush=True)
+        finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            if restore_target:
+                _set_omarchy_theme(restore_target)
 
     w_a1 = results[0]["watts_median"]
     w_b = results[1]["watts_median"]

@@ -36,7 +36,7 @@ PLAIN_RECIPES: dict[str, tuple[str, str]] = {
     "wifi-powersave": ("Turn on Wi-Fi power saving", "Saves ~1–2 W when Wi-Fi is idle"),
     "nvme-runtime-pm": ("Let your SSD sleep when idle", "Saves ~0.2–0.8 W without affecting speed"),
     "omarchy-idle": ("Turn off animated screensaver & lock after 3 min", "Stops the screen from staying awake during breaks"),
-    "idle-dim-service": ("Auto-dim your screen after 1 min idle", "Dims to 10% during pauses; restores when you move"),
+    "idle-dim-service": ("Auto-dim your screen on battery after 1 min idle", "Dims to 10% on battery pauses; pauses automatically on AC"),
     "power-profile-saver": ("Switch to Battery Saver mode", "Saves ~0.5–2 W with lower background CPU draw"),
     "hyprland-vfr": ("Enable Variable Frame Rate", "Stops redrawing static desktop frames"),
     "nmi-watchdog": ("Disable kernel lockup watchdog (advanced)", "Small wakeup reduction; disables hard-lockup detection"),
@@ -248,6 +248,30 @@ def human_recipe_label(recipe_id: str, fallback: str = "") -> str:
     return fallback or recipe_id
 
 
+def format_target_gauge(idle_target: dict) -> list[str]:
+    """Render a compact, motivating hardware-class efficiency gauge."""
+    if not idle_target:
+        return []
+    low_w = idle_target.get("target_low_w")
+    high_w = idle_target.get("target_high_w")
+    label = idle_target.get("class_label") or "Linux laptop"
+    score = idle_target.get("score_pct")
+    status_line = idle_target.get("status_line") or ""
+
+    if score is not None:
+        filled = max(0, min(20, round(score / 5.0)))
+        bar = "█" * filled + "░" * (20 - filled)
+        star = "★ " if score >= 85 else ""
+        lines = [
+            f"Hardware score:  [{bar}]  {score}/100",
+            f"{star}{label} goal: {low_w:.1f}–{high_w:.1f} W  ·  {status_line}",
+        ]
+        return lines
+    if low_w is not None and high_w is not None:
+        return [f"{label} idle goal: {low_w:.1f}–{high_w:.1f} W on battery"]
+    return []
+
+
 def summarize_human_status(doc: dict) -> dict:
     """Turn a doctor JSON payload into a calm, plain-English status overview."""
     analysis = doc.get("analysis") or {}
@@ -262,6 +286,12 @@ def summarize_human_status(doc: dict) -> dict:
     full_wh = summary.get("full_wh")
     quick_wins = [f for f in findings if f.get("severity") == "QUICK_WIN"]
     recipes = summary.get("quick_win_recipes") or []
+    idle_target = summary.get("idle_target") or doctor_mod.estimate_idle_target(snap)
+    bg_drains = summary.get("background_drains") or doctor_mod.analyze_background_drains(snap)
+    busy_apps = bg_drains.get("busy_apps") or []
+    optional_services = bg_drains.get("optional_services") or []
+    observer_apps = bg_drains.get("observer_apps") or []
+    has_bg_findings = bool(busy_apps or optional_services)
 
     # Human verdict headline
     if not has_battery:
@@ -271,9 +301,10 @@ def summarize_human_status(doc: dict) -> dict:
         headline = "Plugged in — settings check complete"
         subline = "Unplug anytime to measure real battery hours."
     elif watts is not None and est_hours is not None:
-        if est_hours >= 8.0 or watts <= 5.5:
+        tier = idle_target.get("tier")
+        if tier in ("target-crushed", "in-target") or (tier is None and (est_hours >= 8.0 or watts <= 5.5)):
             grade = "Great shape"
-        elif est_hours >= 5.0 or watts <= 8.5:
+        elif tier == "close" or (tier is None and (est_hours >= 5.0 or watts <= 8.5)):
             grade = "Good, with room to improve"
         else:
             grade = "Draining faster than expected"
@@ -300,6 +331,10 @@ def summarize_human_status(doc: dict) -> dict:
     panel_type = summary.get("panel_type", "unknown")
 
     body: list[str] = []
+    gauge_lines = format_target_gauge(idle_target)
+    if gauge_lines:
+        body.extend(gauge_lines)
+        body.append("")
     if healthy_tags:
         body.append("Already working well:  " + "  ·  ".join(f"✓ {t}" for t in healthy_tags[:5]))
     if recipes:
@@ -318,6 +353,8 @@ def summarize_human_status(doc: dict) -> dict:
         elif "hybrid-dgpu-active" in open_ids:
             body.append("Core settings look good, but your dedicated GPU is staying awake.")
             body.append("  • That can draw 5–15 W idle — check 'Optimize further' for guidance.")
+        elif has_bg_findings:
+            body.append("Core settings look great, but a few background items are active:")
         elif "display-brightness" in open_ids:
             body.append("Core settings look great. Your screen brightness is quite high —")
             body.append("  • lowering it is the fastest way to add extra hours.")
@@ -326,6 +363,22 @@ def summarize_human_status(doc: dict) -> dict:
             body.append("  • a darker theme can save extra battery.")
         else:
             body.append("Your laptop is already well-tuned — no obvious leaks found.")
+
+    if has_bg_findings:
+        if recipes or kbd_on or "hybrid-dgpu-active" in open_ids:
+            body.append("")
+            body.append("Also noticed in the background:")
+        shown = 0
+        for app in busy_apps[:2]:
+            body.append(f"  • {app['name']} is using ~{app['cpu_pct']:.0f}% of a CPU core")
+            shown += 1
+        for svc in optional_services[: max(0, 3 - shown)]:
+            body.append(f"  • {svc['name']} is running in the background")
+
+    if observer_apps and on_battery:
+        obs_names = " / ".join(a["name"] for a in observer_apps[:2])
+        body.append("")
+        body.append(f"(Note: {obs_names} was active during this scan — quiet idle will be lower.)")
 
     return {
         "headline": headline,
@@ -339,11 +392,14 @@ def summarize_human_status(doc: dict) -> dict:
         "panel_type": panel_type,
         "on_battery": on_battery,
         "open_ids": open_ids,
+        "idle_target": idle_target,
+        "bg_drains": bg_drains,
+        "has_bg_findings": has_bg_findings,
     }
 
 
 def build_home_actions(status: dict, applied_count: int = 0) -> list[tuple[str, str]]:
-    """Build a calm, 3–4 choice home prompt tailored to what this laptop actually needs."""
+    """Build a calm, 3–5 choice home prompt tailored to what this laptop actually needs."""
     actions: list[tuple[str, str]] = []
     recipes = status["recipes"]
 
@@ -357,13 +413,18 @@ def build_home_actions(status: dict, applied_count: int = 0) -> list[tuple[str, 
     else:
         if status.get("kbd_on"):
             actions.append(("kbd_off_now", "Turn off keyboard backlight now (instant)"))
+        elif status.get("has_bg_findings"):
+            actions.append(("bg_apps", "Inspect busy background apps & services"))
         else:
             actions.append(("done", "Done — everything looks great"))
+
+    if status.get("has_bg_findings") and not any(k == "bg_apps" for k, _ in actions):
+        actions.append(("bg_apps", "Inspect busy background apps & services"))
 
     if status.get("panel_type") == "oled" and "omarchy-theme" in status.get("open_ids", set()):
         actions.append(("themes", "Try a darker theme for your OLED screen"))
 
-    actions.append(("deeper", "Optimize further (brightness, animations, themes, plugins)..."))
+    actions.append(("deeper", "Optimize further (brightness, apps, animations, themes)..."))
 
     manage_lbl = f"Undo or review changes ({applied_count} applied) / Share card" if applied_count > 0 else "View technical details or share summary card"
     actions.append(("manage", manage_lbl))
@@ -815,8 +876,90 @@ def summarize_phases_for_human(records: list[dict]) -> dict:
     return {"headline": headline, "body": body, "actions": actions}
 
 
-def _flow_optimize_further(status: dict, plain: bool) -> None:
+def build_background_actions(bg_drains: dict) -> list[tuple[str, str]]:
+    """Build safe, plain-English actions for the Background Apps & Services screen."""
+    actions: list[tuple[str, str]] = []
+    for svc in (bg_drains.get("optional_services") or []):
+        actions.append((f"disable_svc:{svc['unit']}", f"Pause & disable '{svc['name']}' (reversible)"))
+    actions.append(("rescan", "Re-check background activity now (5s)"))
+    actions.append(("back", "← Back"))
+    return actions
+
+
+def _flow_background_apps(doc: dict, plain: bool) -> dict | None:
+    """Plain-English inspection & safe cleanup of busy background apps and optional user services."""
+    current_doc = doc
+    updated = False
+    while True:
+        analysis = current_doc.get("analysis") or {}
+        summary = analysis.get("summary") or {}
+        bg = summary.get("background_drains") or doctor_mod.analyze_background_drains(current_doc.get("snapshot") or {})
+        busy_apps = bg.get("busy_apps") or []
+        opt_svcs = bg.get("optional_services") or []
+        observers = bg.get("observer_apps") or []
+
+        body: list[str] = []
+        if busy_apps:
+            body.append("Busy apps right now:")
+            for app in busy_apps:
+                body.append(f"  • {app['name']} (~{app['cpu_pct']:.0f}% of a CPU core)")
+                body.append(f"    {app['tip']}")
+        else:
+            body.append("✓ No unexpected background apps are keeping your CPU busy right now.")
+
+        if opt_svcs:
+            body.append("")
+            body.append("Optional background services running:")
+            for svc in opt_svcs:
+                body.append(f"  • {svc['name']}")
+                body.append(f"    {svc['why']}")
+        else:
+            body.append("")
+            body.append("✓ No known extra background services (dictation, file indexers, sync) are running.")
+
+        if observers:
+            obs_str = ", ".join(f"{o['name']} (~{o['cpu_pct']:.0f}%)" for o in observers)
+            body.append("")
+            body.append(f"Also active during this scan: {obs_str}")
+            body.append("  (Not a leak — that's just this terminal/session.)")
+
+        _clear_screen(plain)
+        _render_card("Background Apps & Services", body, plain=plain)
+
+        actions = build_background_actions(bg)
+        choice = choose_one("What would you like to do?", actions, plain=plain)
+        if choice in (None, "back"):
+            return current_doc if updated else None
+        if choice == "rescan":
+            refreshed = _spin_run_json("Checking background activity (5s)...", "doctor.py", ["--seconds", "5"], plain=plain)
+            if isinstance(refreshed, dict) and "analysis" in refreshed:
+                current_doc = refreshed
+                updated = True
+        elif choice.startswith("disable_svc:"):
+            unit = choice.split(":", 1)[1]
+            svc_info = next((s for s in opt_svcs if s["unit"] == unit), {"name": unit, "why": ""})
+            if confirm(f"Stop and disable '{svc_info['name']}'? (You can re-enable anytime.)", plain=plain):
+                res = subprocess.run(
+                    ["systemctl", "--user", "disable", "--now", unit],
+                    check=False,
+                    text=True,
+                    capture_output=True,
+                )
+                if res.returncode == 0:
+                    print(f"✓ Stopped & disabled {svc_info['name']}.")
+                    print(f"  Re-enable anytime: systemctl --user enable --now {unit}")
+                    refreshed = _spin_run_json("Refreshing status (4s)...", "doctor.py", ["--seconds", "4"], plain=plain)
+                    if isinstance(refreshed, dict) and "analysis" in refreshed:
+                        current_doc = refreshed
+                        updated = True
+                else:
+                    print(f"Could not disable {unit}: {(res.stderr or res.stdout).strip()}")
+                    pause(plain)
+
+
+def _flow_optimize_further(doc: dict, status: dict, plain: bool) -> dict | None:
     on_battery = status["on_battery"]
+    updated_doc: dict | None = None
     while True:
         _clear_screen(plain)
         _render_card(
@@ -825,6 +968,7 @@ def _flow_optimize_further(status: dict, plain: bool) -> None:
             plain=plain,
         )
         opts: list[tuple[str, str]] = []
+        opts.append(("bg_apps", "Check busy background apps & services (instant)"))
         if on_battery:
             opts.append(("bright_curve", "Find your screen's sweet-spot brightness (~5 min hands-off)"))
             if status.get("has_kbd"):
@@ -844,8 +988,14 @@ def _flow_optimize_further(status: dict, plain: bool) -> None:
 
         choice = choose_one("Choose an area to explore:", opts, plain=plain)
         if choice in (None, "back"):
-            return
-        if choice == "bright_curve":
+            return updated_doc
+        if choice == "bg_apps":
+            res_doc = _flow_background_apps(updated_doc or doc, plain)
+            if res_doc is not None:
+                updated_doc = res_doc
+                status = summarize_human_status(updated_doc)
+                on_battery = status["on_battery"]
+        elif choice == "bright_curve":
             _run_display_flow(
                 [],
                 "Your screen will step through 5 brightness levels (~5 min hands-off) to find the efficiency sweet spot.",
@@ -1004,10 +1154,16 @@ def main() -> None:
                 else:
                     print("Could not turn off keyboard backlight.")
                     pause(args.plain)
+            elif choice == "bg_apps":
+                updated = _flow_background_apps(doc, args.plain)
+                if updated is not None:
+                    doc = updated
             elif choice == "themes":
                 _run_themes_flow(args.plain, status["on_battery"])
             elif choice == "deeper":
-                _flow_optimize_further(status, args.plain)
+                updated = _flow_optimize_further(doc, status, args.plain)
+                if updated is not None:
+                    doc = updated
             elif choice == "manage":
                 if _flow_manage(doc, args.plain):
                     refreshed = _spin_run_json("Refreshing status...", "doctor.py", ["--seconds", "2"], plain=args.plain)
