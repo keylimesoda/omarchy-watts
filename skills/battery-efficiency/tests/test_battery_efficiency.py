@@ -463,6 +463,14 @@ class DoctorAndTuneTests(unittest.TestCase):
             if "--json" in args:
                 json.loads(res.stdout)
 
+        # Symlinked invocation (simulating ~/.local/bin/omarchy-watts-tune after install-cli)
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / "omarchy-watts-tune"
+            link.symlink_to(launcher)
+            res = subprocess.run([str(link), "tune", "list", "--json"], text=True, capture_output=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"symlinked launcher failed: {res.stderr}")
+            self.assertIsInstance(json.loads(res.stdout), list)
+
     def test_omarchy4_compat_idle_dim_bool_vfr_theme_name_and_lua_eval(self):
         from platform_inventory import classify_panel, hyprland_lua_config_expr
 

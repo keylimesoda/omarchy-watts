@@ -2,7 +2,8 @@
 set -euo pipefail
 
 SKILL_NAME="battery-efficiency"
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+SOURCE_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$SOURCE_PATH")" && pwd -P)"
 SKILL_SRC="$SCRIPT_DIR/skills/$SKILL_NAME"
 
 # Matches Omarchy's shared + per-agent skill discovery layout.
