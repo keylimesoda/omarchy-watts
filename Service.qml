@@ -26,6 +26,7 @@ Item {
     property string hardwareClassLabel: "Linux laptop"
     property real targetLowW: 3.5
     property real targetHighW: 5.5
+    property var hardwareBreakdown: []
 
     property bool dimmed: false
     property int savedBrightness: 0
@@ -76,6 +77,7 @@ Item {
                     if (typeof parsed.class_label === "string" && parsed.class_label) root.hardwareClassLabel = parsed.class_label
                     if (typeof parsed.target_low_w === "number" && parsed.target_low_w > 0) root.targetLowW = parsed.target_low_w
                     if (typeof parsed.target_high_w === "number" && parsed.target_high_w > root.targetLowW) root.targetHighW = parsed.target_high_w
+                    if (Array.isArray(parsed.breakdown)) root.hardwareBreakdown = parsed.breakdown
                 } catch (e) {}
             }
         }
