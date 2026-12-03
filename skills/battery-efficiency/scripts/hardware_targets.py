@@ -27,10 +27,14 @@ from platform_inventory import classify_panel
 
 
 # ---------------------------------------------------------------------------
-# Bootstrap Hardware Power Catalog (extensible)
+# Bootstrap Hardware Power Catalog (extensible, strictly additive)
 # ---------------------------------------------------------------------------
-# Baseline idle wattage ranges assume a quiet Linux desktop with ~30% indoor
-# display brightness, Wi-Fi power_save enabled, and dGPU (if any) suspended.
+# Every component contributes its own real idle watt budget so the rows in the
+# breakdown literally sum to the total Target idle (quiet Linux desktop at
+# ~30% indoor brightness, Wi-Fi power_save enabled, dGPU suspended if present).
+#
+#   Total Target = Platform/SoC + Internal Display (+ Refresh / 4K / dGPU / Ext)
+#
 # Ordered from most specific silicon match to broadest fallback.
 
 CPU_CATALOG: list[dict] = [
@@ -38,92 +42,92 @@ CPU_CATALOG: list[dict] = [
         "id": "apple-silicon",
         "label": "Apple Silicon",
         "patterns": (r"\bapple\b", r"\bm[1-4]\s*(pro|max|ultra)?\b"),
-        "base_low_w": 2.0,
-        "base_high_w": 3.2,
+        "base_low_w": 1.1,
+        "base_high_w": 1.8,
     },
     {
         "id": "intel-lunar-lake",
         "label": "Intel Lunar Lake",
         "patterns": (r"\bultra\s+[579]\s+2\d{2}v\b",),
-        "base_low_w": 2.0,
-        "base_high_w": 3.2,
+        "base_low_w": 1.1,
+        "base_high_w": 1.8,
     },
     {
         "id": "intel-panther-lake",
         "label": "Intel Panther Lake",
         "patterns": (r"\bultra\s+x?[3579]\s+3\d{2}[a-z]?\b",),
-        "base_low_w": 2.2,
-        "base_high_w": 3.5,
+        "base_low_w": 1.3,
+        "base_high_w": 2.1,
     },
     {
         "id": "intel-core-ultra-u",
         "label": "Intel Core Ultra U",
         "patterns": (r"\bultra\s+[579]\s+[12]\d{2}u\b",),
-        "base_low_w": 2.8,
-        "base_high_w": 4.2,
+        "base_low_w": 1.9,
+        "base_high_w": 2.8,
     },
     {
         "id": "intel-core-ultra-hx",
         "label": "Intel Core Ultra HX",
         "patterns": (r"\bultra\s+x?[579]\s+\d{3}hx\b",),
-        "base_low_w": 4.8,
-        "base_high_w": 7.2,
+        "base_low_w": 3.9,
+        "base_high_w": 5.8,
     },
     {
         "id": "intel-core-ultra-h",
         "label": "Intel Core Ultra H",
         "patterns": (r"\bultra\s+[579]\s+[12]\d{2}h\b",),
-        "base_low_w": 3.4,
-        "base_high_w": 5.0,
+        "base_low_w": 2.5,
+        "base_high_w": 3.6,
     },
     {
         "id": "intel-core-ultra-generic",
         "label": "Intel Core Ultra",
         "patterns": (r"core(?:\(tm\))?\s+ultra",),
-        "base_low_w": 2.6,
-        "base_high_w": 4.2,
+        "base_low_w": 1.7,
+        "base_high_w": 2.8,
     },
     {
         "id": "amd-ryzen-ai",
         "label": "AMD Ryzen AI",
         "patterns": (r"\bryzen\s+ai\b",),
-        "base_low_w": 2.6,
-        "base_high_w": 4.0,
+        "base_low_w": 1.7,
+        "base_high_w": 2.6,
     },
     {
         "id": "amd-ryzen-hx",
         "label": "AMD Ryzen HX",
         "patterns": (r"\bryzen\s+[579]\s+\d{4}hx\b",),
-        "base_low_w": 4.8,
-        "base_high_w": 7.2,
+        "base_low_w": 3.9,
+        "base_high_w": 5.8,
     },
     {
         "id": "amd-ryzen-hs",
         "label": "AMD Ryzen HS",
         "patterns": (r"\bryzen\s+[579]\s+\d{4}hs\b",),
-        "base_low_w": 3.6,
-        "base_high_w": 5.4,
+        "base_low_w": 2.7,
+        "base_high_w": 4.0,
     },
     {
         "id": "amd-ryzen-u",
         "label": "AMD Ryzen U",
         "patterns": (r"\bryzen\s+[3579]\s+\d{4}u\b", r"\bryzen\s+pro\s+\d{4}u\b"),
-        "base_low_w": 3.0,
-        "base_high_w": 4.5,
+        "base_low_w": 2.1,
+        "base_high_w": 3.1,
     },
     {
         "id": "intel-core-p",
         "label": "Intel P-series",
         "patterns": (r"\bi[3579]-1[23]\d{2}p\b",),
-        "base_low_w": 3.6,
-        "base_high_w": 5.2,
+        "base_low_w": 2.7,
+        "base_high_w": 3.8,
     },
     {
         "id": "intel-core-h",
         "label": "Intel H-series",
         "patterns": (r"\bi[579]-\d{4,5}h[xk]?\b",),
-        "base_low_w": 4.6,
-        "base_high_w": 7.0,
+        "base_low_w": 3.7,
+        "base_high_w": 5.6,
     },
     {
         "id": "intel-11-13-u",
@@ -132,8 +136,8 @@ CPU_CATALOG: list[dict] = [
             r"\bi[357]-1[123]\d{2}(?:u|g[47])\b",
             r"\b1[123]th\s+gen\b.*\bi[357]\b",
         ),
-        "base_low_w": 2.8,
-        "base_high_w": 4.2,
+        "base_low_w": 1.9,
+        "base_high_w": 2.8,
     },
     {
         "id": "intel-8-10-u",
@@ -142,27 +146,28 @@ CPU_CATALOG: list[dict] = [
             r"\bi[357]-(?:8|9|10)\d{3}(?:u|g[147]|y)\b",
             r"\b(?:8|9|10)th\s+gen\b.*\bi[357]\b",
         ),
-        "base_low_w": 3.4,
-        "base_high_w": 5.0,
+        "base_low_w": 2.5,
+        "base_high_w": 3.6,
     },
 ]
 
 FALLBACK_CPU: dict = {
     "id": "generic-laptop",
     "label": "Linux Laptop CPU",
-    "base_low_w": 3.4,
-    "base_high_w": 5.2,
+    "base_low_w": 2.5,
+    "base_high_w": 3.8,
 }
 
 
-# Display diagonal size tiers (additive over compact 13" baseline).
+# Internal display power budgets at ~30% indoor brightness (additive with Platform/SoC).
 DISPLAY_SIZE_TIERS: list[tuple[float, float, float, str]] = [
-    # (max_inches, add_low_w, add_high_w, label)
-    (13.5, 0.0, 0.0, "compact panel"),
-    (14.9, 0.2, 0.3, '14" class panel'),
-    (16.9, 0.5, 0.9, '15–16" class panel'),
-    (99.0, 0.8, 1.4, '17"+ class panel'),
+    # (max_inches, disp_low_w, disp_high_w, label)
+    (13.5, 0.9, 1.4, "compact panel"),
+    (14.9, 1.1, 1.7, '14" class panel'),
+    (16.9, 1.4, 2.3, '15–16" class panel'),
+    (99.0, 1.7, 2.8, '17"+ class panel'),
 ]
+DEFAULT_DISPLAY_BUDGET: tuple[float, float] = (0.9, 1.4)
 
 
 def match_cpu_catalog(cpu_model: str) -> dict:
@@ -290,30 +295,30 @@ def estimate_component_target(snap: dict) -> dict:
     external_count = mon["external_count"]
     panel_type = (disp.get("panel_classification") or {}).get("panel_type", "unknown")
 
+    panel_suffix = f" {panel_type.upper()}" if panel_type in ("ips", "oled") else ""
+    hz_suffix = f" · {int(round(refresh_hz))} Hz" if (refresh_hz is not None and refresh_hz < 75.0) else ""
     if inches is not None:
-        for max_in, add_l, add_h, tier_lbl in DISPLAY_SIZE_TIERS:
+        for max_in, disp_l, disp_h, _tier_lbl in DISPLAY_SIZE_TIERS:
             if inches <= max_in:
-                panel_suffix = f" {panel_type.upper()}" if panel_type in ("ips", "oled") else ""
-                hz_suffix = f" · {int(round(refresh_hz))} Hz" if (refresh_hz is not None and refresh_hz < 75.0) else ""
-                if add_l > 0 or add_h > 0:
-                    low_w += add_l
-                    high_w += add_h
-                    breakdown.append({
-                        "component": "Display",
-                        "detail": f'{int(round(inches))}"{panel_suffix}{hz_suffix}',
-                        "low_w": add_l,
-                        "high_w": add_h,
-                        "kind": "add",
-                    })
-                else:
-                    breakdown.append({
-                        "component": "Display",
-                        "detail": f'{int(round(inches))}"{panel_suffix}{hz_suffix}',
-                        "low_w": 0.0,
-                        "high_w": 0.0,
-                        "kind": "baseline",
-                    })
+                low_w += disp_l
+                high_w += disp_h
+                breakdown.append({
+                    "component": "Display",
+                    "detail": f'{int(round(inches))}"{panel_suffix}{hz_suffix}',
+                    "low_w": disp_l,
+                    "high_w": disp_h,
+                })
                 break
+    else:
+        disp_l, disp_h = DEFAULT_DISPLAY_BUDGET
+        low_w += disp_l
+        high_w += disp_h
+        breakdown.append({
+            "component": "Display",
+            "detail": f"Internal{panel_suffix} display",
+            "low_w": disp_l,
+            "high_w": disp_h,
+        })
 
     if refresh_hz is not None:
         if refresh_hz >= 110.0:

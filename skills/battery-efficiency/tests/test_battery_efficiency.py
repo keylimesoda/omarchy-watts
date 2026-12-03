@@ -729,8 +729,11 @@ class DoctorAndTuneTests(unittest.TestCase):
         self.assertEqual(tgt["hardware_class"], "intel-panther-lake")
         self.assertIn("Intel Panther Lake", tgt["class_label"])
         self.assertIn('14" OLED 120 Hz', tgt["class_label"])
-        # Base 2.2-3.5 + 14" (+0.2/+0.3) + 120 Hz (+0.3/+0.6) = 2.7-4.4 W
+        # Base 1.3-2.1 (Panther Lake SoC) + 1.1-1.7 (14" OLED) + 0.3-0.6 (120 Hz) = 2.7-4.4 W
         self.assertEqual((tgt["target_low_w"], tgt["target_high_w"]), (2.7, 4.4))
+        self.assertTrue(all(b["low_w"] > 0 and b["high_w"] > 0 for b in tgt["breakdown"]))
+        self.assertAlmostEqual(sum(b["low_w"] for b in tgt["breakdown"]), tgt["target_low_w"], places=1)
+        self.assertAlmostEqual(sum(b["high_w"] for b in tgt["breakdown"]), tgt["target_high_w"], places=1)
         self.assertEqual(tgt["tier"], "in-target")
         self.assertGreaterEqual(tgt["score_pct"], 85)
 

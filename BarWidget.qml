@@ -432,12 +432,9 @@ BarWidget {
                                 id: compRight
                                 anchors.right: parent.right
                                 textFormat: Text.PlainText
-                                text: modelData.kind === "baseline"
-                                    ? "baseline"
-                                    : (modelData.kind === "add" ? "+" : "")
-                                      + I18n.formatNumber(modelData.low_w, 1) + "–" + I18n.formatNumber(modelData.high_w, 1) + " W"
+                                text: I18n.formatNumber(modelData.low_w, 1) + "–" + I18n.formatNumber(modelData.high_w, 1) + " W"
                                 color: root.popupInk
-                                opacity: modelData.kind === "baseline" ? 0.55 : 0.78
+                                opacity: 0.78
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.caption
                             }
