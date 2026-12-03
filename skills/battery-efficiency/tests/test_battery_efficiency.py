@@ -1,5 +1,6 @@
 """Hardware-independent regression tests: python3 -m unittest discover -s skills/battery-efficiency/tests -v"""
 import importlib.util
+import json
 import os
 import signal
 import subprocess
@@ -142,5 +143,327 @@ class CollectorTests(unittest.TestCase):
         after = set(Path("/tmp").glob("battery-audit-*"))
         self.assertEqual(after - before, set())
 
+
+import battery
+import doctor
+import platform_inventory
+import tune
+
+audit_themes = load("audit-themes")
+audit_display = load("audit-display")
+audit_visuals = load("audit-visuals")
+
+
+class BatteryAccountingTests(unittest.TestCase):
+    def test_charge_now_fallback_and_signed_current_and_device_exclusion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = Path(tmp)
+            # System battery exposing charge_now + signed current_now (e.g., Apple Silicon / ThinkPad EC)
+            b0 = ps / "BAT0"
+            b0.mkdir()
+            (b0 / "type").write_text("Battery\n")
+            (b0 / "status").write_text("Discharging\n")
+            (b0 / "uevent").write_text(
+                "POWER_SUPPLY_STATUS=Discharging\n"
+                "POWER_SUPPLY_PRESENT=1\n"
+                "POWER_SUPPLY_CURRENT_NOW=-500000\n"
+                "POWER_SUPPLY_VOLTAGE_NOW=12000000\n"
+                "POWER_SUPPLY_CHARGE_NOW=4000000\n"
+                "POWER_SUPPLY_CHARGE_FULL=5000000\n"
+                "POWER_SUPPLY_CHARGE_FULL_DESIGN=5200000\n"
+                "POWER_SUPPLY_VOLTAGE_MIN_DESIGN=11400000\n"
+            )
+            # Peripheral mouse battery (must be excluded)
+            mouse = ps / "hidpp_battery_0"
+            mouse.mkdir()
+            (mouse / "type").write_text("Battery\n")
+            (mouse / "scope").write_text("Device\n")
+            (mouse / "uevent").write_text("POWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_POWER_NOW=99000000\n")
+
+            bats = battery.discover_system_batteries(ps)
+            self.assertEqual([b.name for b in bats], ["BAT0"])
+            state, watts = battery.battery_watts_sample(bats)
+            self.assertEqual(state, "Discharging")
+            self.assertAlmostEqual(watts, 6.0, places=3)
+            # 4,000,000 uAh * 12,000,000 uV / 1e6 = 48,000,000 uWh (48 Wh)
+            self.assertEqual(battery.battery_energy_uwh(b0), 48_000_000)
+            meta = battery.battery_metadata(bats)
+            self.assertAlmostEqual(meta[0]["full_wh"], 57.0, places=2)
+            self.assertAlmostEqual(battery.hours_at_watts(57.0, 5.7), 10.0, places=2)
+            self.assertAlmostEqual(battery.hours_gained(57.0, 9.5, 4.75), 6.0, places=2)
+
+
+class PlatformInventoryExtendedTests(unittest.TestCase):
+    def test_hybrid_nvidia_dgpu_and_amd_platform_and_panel_classification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pci = root / "pci"
+            igpu = pci / "0000:00:02.0"
+            dgpu = pci / "0000:01:00.0"
+            (igpu / "power").mkdir(parents=True)
+            (dgpu / "power").mkdir(parents=True)
+            (igpu / "class").write_text("0x030000\n")
+            (igpu / "vendor").write_text("0x8086\n")
+            (igpu / "device").write_text("0x9a49\n")
+            (igpu / "boot_vga").write_text("1\n")
+            (igpu / "power/control").write_text("auto\n")
+            (igpu / "power/runtime_status").write_text("active\n")
+
+            (dgpu / "class").write_text("0x030200\n")
+            (dgpu / "vendor").write_text("0x10de\n")
+            (dgpu / "device").write_text("0x25a0\n")
+            (dgpu / "boot_vga").write_text("0\n")
+            (dgpu / "power/control").write_text("on\n")
+            (dgpu / "power/runtime_status").write_text("active\n")
+
+            nv_params = root / "nvidia_params"
+            nv_params.write_text("DynamicPowerManagement: 0x02\n")
+
+            gp = platform_inventory.gpu_power_inventory(
+                pci_root=pci, drm_root=root / "drm_empty", nvidia_params_path=nv_params, proc_root=root / "proc_empty"
+            )
+            self.assertTrue(gp["hybrid_gpu"])
+            self.assertEqual(gp["active_dgpus"], ["0000:01:00.0"])
+            self.assertEqual(gp["nvidia_rtd3"], "0x02")
+
+            # AMD platform probes
+            cpu = root / "cpu"
+            (cpu / "amd_pstate").mkdir(parents=True)
+            (cpu / "amd_pstate/status").write_text("active\n")
+            drm = root / "drm"
+            (drm / "card0-eDP-1/amdgpu").mkdir(parents=True)
+            (drm / "card0-eDP-1/amdgpu/panel_power_savings").write_text("1\n")
+            amd = platform_inventory.amd_platform_info(cpu_root=cpu, drm_root=drm, debug_root=root / "dbg")
+            self.assertEqual(amd["amd_pstate"]["status"], "active")
+            self.assertEqual(amd["amdgpu_abm"]["card0-eDP-1"], "1")
+
+            # Panel classification
+            self.assertEqual(platform_inventory.classify_panel(["Alphanumeric Data String: ATNA40YK07"])["panel_type"], "oled")
+            self.assertEqual(platform_inventory.classify_panel(["Display Product Name: LP133WU1-SPB1"])["panel_type"], "ips")
+            self.assertEqual(platform_inventory.classify_panel(["Generic Monitor"])["panel_type"], "unknown")
+
+    def test_amd_s0ix_suspend_comparison(self):
+        before = {
+            "boottime": 100, "monotonic": 100, "boot_id": "b1",
+            "batteries": {"BAT0": {"energy_uwh": 50_000_000, "status": "Discharging"}},
+            "s0ix_us": None, "amd_s0ix_us": 2_000_000,
+        }
+        after = {
+            "boottime": 3700, "monotonic": 110, "boot_id": "b1",
+            "batteries": {"BAT0": {"energy_uwh": 49_000_000, "status": "Discharging"}},
+            "s0ix_us": None, "amd_s0ix_us": 3_502_000_000,
+        }
+        res = suspend.compare(before, after)
+        self.assertAlmostEqual(res["s0ix_delta_seconds"], 3500.0, places=2)
+        self.assertAlmostEqual(res["energy_loss_wh"], 1.0, places=3)
+
+
+class ThemeDisplayVisualTests(unittest.TestCase):
+    def test_theme_scoring_ranking_and_ips_vs_oled_guidance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sys_dir = root / "sys_themes"
+            usr_dir = root / "usr_themes"
+            for base, name, bg, fg, accent in (
+                (sys_dir, "matte-black", "#000000", "#d4d4d4", "#888888"),
+                (sys_dir, "tokyo-night", "#1a1b26", "#c0caf5", "#7aa2f7"),
+                (sys_dir, "catppuccin-latte", "#eff1f5", "#4c4f69", "#1e66f5"),
+                (usr_dir, "tokyo-night", "#16161e", "#c0caf5", "#7aa2f7"),  # user override
+            ):
+                d = base / name
+                d.mkdir(parents=True)
+                (d / "colors.toml").write_text(f'background = "{bg}"\nforeground = "{fg}"\naccent = "{accent}"\n')
+
+            cur = root / "current_theme"
+            cur.symlink_to(sys_dir / "catppuccin-latte")
+
+            disc = audit_themes.discover_themes(system_dir=sys_dir, user_dir=usr_dir, current_link=cur)
+            names = [t["name"] for t in disc["themes"]]
+            self.assertEqual(names, ["matte-black", "tokyo-night", "catppuccin-latte"])
+            self.assertEqual(disc["themes"][0]["tier"], "oled-optimal")
+            self.assertEqual(disc["themes"][-1]["tier"], "light")
+            self.assertEqual(disc["active_theme"], "catppuccin-latte")
+            # User override takes precedence
+            tn = next(t for t in disc["themes"] if t["name"] == "tokyo-night")
+            self.assertEqual(tn["source"], "user")
+            self.assertEqual(tn["background"], "#16161e")
+            # Blue-weighted OLED check: pure blue > pure green at equal sRGB intensity
+            self.assertGreater(
+                audit_themes.oled_subpixel_power((0.0, 0.0, 1.0)),
+                audit_themes.oled_subpixel_power((0.0, 1.0, 0.0)),
+            )
+
+            oled_rec = audit_themes.build_recommendations(disc, {"panel_type": "oled", "confidence": "high"})
+            self.assertTrue(oled_rec["recommend_theme_experiment"])
+            ips_rec = audit_themes.build_recommendations(disc, {"panel_type": "ips", "confidence": "high"})
+            self.assertFalse(ips_rec["recommend_theme_experiment"])
+            self.assertIn("IPS LCD", ips_rec["guidance"])
+
+    def test_brightness_curve_knee_and_hours(self):
+        pts = [
+            {"pct": 15, "watts_median": 3.5},
+            {"pct": 35, "watts_median": 4.0},
+            {"pct": 60, "watts_median": 5.0},
+            {"pct": 85, "watts_median": 6.8},
+            {"pct": 100, "watts_median": 8.6},
+        ]
+        summary = audit_display.summarize_brightness_curve(pts, full_wh=57.0)
+        self.assertAlmostEqual(summary["span_watts"], 5.1, places=2)
+        self.assertEqual(summary["knee"]["from_pct"], 85.0)
+        self.assertEqual(summary["knee"]["to_pct"], 100.0)
+        self.assertGreater(summary["knee"]["hours_gained_lowering"], 1.0)
+        self.assertIn("85%", summary["recommendation"])
+
+    def test_visual_budget_scorecard(self):
+        trials = [
+            {"name": "blur", "description": "Disable blur", "baseline_w": 6.4, "candidate_w": 5.1},
+            {"name": "shadow", "description": "Disable shadow", "baseline_w": 6.0, "candidate_w": 5.95},
+            {"name": "animations", "description": "Disable animations", "baseline_w": 6.0, "candidate_w": 5.65},
+        ]
+        card = audit_visuals.summarize_visual_budget(trials, full_wh=60.0)
+        verdicts = {r["name"]: r["verdict"] for r in card}
+        self.assertEqual(verdicts["blur"], "high-savings")
+        self.assertEqual(verdicts["animations"], "moderate-savings")
+        self.assertEqual(verdicts["shadow"], "keep-as-is")
+
+
+class DoctorAndTuneTests(unittest.TestCase):
+    def test_doctor_analysis_and_share_card(self):
+        snap = {
+            "hardware": {"vendor": "Framework", "product": "Laptop 13", "cpu": "AMD Ryzen 7 7840U", "kernel": "6.12.1-arch1"},
+            "batteries": [{"name": "BAT1", "full_wh": 61.0, "health_pct": 98.0, "cycle_count": "12"}],
+            "sampling": {"states": ["Discharging"], "watts_median": 11.2, "total_full_wh": 61.0},
+            "display": {
+                "backlights": [{"device": "amdgpu_bl1", "pct": 82.0}],
+                "keyboard_backlights": [{"device": "chromeos::kbd_backlight", "brightness": "50"}],
+                "panel_classification": {"panel_type": "oled", "confidence": "high"},
+            },
+            "power_policies": {
+                "powerprofilesctl": "balanced",
+                "wifi_power_save": {"wlan0": "Power save: off"},
+                "nvme": [{"name": "nvme0", "bdf": "0000:01:00.0", "pci_power_control": "on"}],
+            },
+            "omarchy": {"idle": {"screensaver": 120, "lock": 600}, "user_plugins": []},
+            "platform_inventory": {
+                "gpu_drivers": [{"driver": "amdgpu"}],
+                "gpu_power": {"hybrid_gpu": True, "active_dgpus": ["0000:02:00.0"], "nvidia_open_holders": [], "aq_drm_devices": None},
+                "amd_platform": {"amd_pstate": {"status": "passive"}},
+                "hyprland_options": {"misc:vfr": 0, "decoration:blur:enabled": 1},
+                "power_services": {"stdout": "Id=tlp.service\nActiveState=active\n\nId=power-profiles-daemon.service\nActiveState=active\n"},
+                "video_decode": {"vainfo": {"available": False, "decode_profile_count": 0}},
+                "snd_hda_power_save": "0",
+            },
+        }
+        analysis = doctor.analyze_report(snap)
+        by_id = {f["id"]: f["severity"] for f in analysis["findings"]}
+        self.assertEqual(by_id["wifi-powersave"], "QUICK_WIN")
+        self.assertEqual(by_id["nvme-runtime-pm"], "QUICK_WIN")
+        self.assertEqual(by_id["omarchy-idle"], "QUICK_WIN")
+        self.assertEqual(by_id["idle-dim-service"], "QUICK_WIN")
+        self.assertEqual(by_id["hyprland-vfr"], "QUICK_WIN")
+        self.assertEqual(by_id["power-profile-saver"], "QUICK_WIN")
+        self.assertEqual(by_id["hybrid-dgpu-active"], "ADVISORY")
+        self.assertEqual(by_id["amd-pstate-mode"], "ADVISORY")
+        self.assertEqual(by_id["power-service-conflict"], "ADVISORY")
+        self.assertEqual(by_id["deep-audit-recommended"], "NEEDS_AUDIT")
+
+        card = doctor.format_share_card(snap, analysis)
+        self.assertIn("Framework Laptop 13", card)
+        self.assertIn("11.20 W", card)
+
+        human = doctor.format_human(analysis)
+        self.assertIn("omarchy-watts-tune tune apply", human)
+        self.assertNotIn("Fix: tune.py", human)
+        self.assertLess(human.index("Wi-Fi power saving"), human.index("NVMe PCI runtime PM"))
+
+    def test_tune_transactional_apply_backup_and_revert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            home = Path(tmp) / "home"
+            state = Path(tmp) / "state"
+            sys_root = Path(tmp) / "sys"
+            root.mkdir()
+            home.mkdir()
+
+            # Existing shell.json must be backed up and restored verbatim
+            shell_json = home / ".config/omarchy/shell.json"
+            shell_json.parent.mkdir(parents=True)
+            orig_shell = '{"version": 1, "idle": {"screensaver": 150, "lock": 300}, "custom": true}\n'
+            shell_json.write_text(orig_shell)
+
+            # Fake NVMe device under sys_root
+            nvme_dev = sys_root / "devices/pci0000:00/0000:01:00.0"
+            (nvme_dev / "power").mkdir(parents=True)
+            (nvme_dev / "vendor").write_text("0x144d\n")
+            (nvme_dev / "device").write_text("0xa80a\n")
+            (nvme_dev / "power/control").write_text("on\n")
+            nvme_cls = sys_root / "class/nvme/nvme0"
+            nvme_cls.mkdir(parents=True)
+            (nvme_cls / "device").symlink_to(nvme_dev)
+
+            ctx = tune.TuneContext(root=root, home=home, state_dir=state, run_system_cmds=False, sys_root=sys_root)
+
+            for rid in ("omarchy-idle", "idle-dim-service", "wifi-powersave", "nvme-runtime-pm", "hyprland-vfr"):
+                res = tune.apply_recipe(ctx, rid)
+                self.assertEqual(res["status"], "applied")
+
+            # Verify files created/updated
+            updated_shell = json.loads(shell_json.read_text())
+            self.assertEqual(updated_shell["idle"], {"screensaver": 0, "lock": 180})
+            self.assertTrue(updated_shell["custom"])
+
+            idle_manifest = home / ".config/omarchy/plugins/local.idle-dim/manifest.json"
+            self.assertTrue(idle_manifest.is_file())
+            self.assertEqual(json.loads(idle_manifest.read_text())["id"], "local.idle-dim")
+
+            udev_rule = root / "etc/udev/rules.d/99-nvme-runtime-pm.rules"
+            self.assertIn('ATTR{vendor}=="0x144d"', udev_rule.read_text())
+            self.assertIn('ATTR{device}=="0xa80a"', udev_rule.read_text())
+
+            wifi_conf = root / "etc/NetworkManager/conf.d/zz-wifi-powersave.conf"
+            self.assertIn("wifi.powersave=3", wifi_conf.read_text())
+
+            st = tune.status_report(ctx)
+            self.assertEqual(len(st["applied"]), 5)
+            self.assertTrue(all(r["files_intact"] for r in st["applied"]))
+
+            # Revert everything and verify exact restoration / removal
+            for rid in list(ctx.load_ledger()["applied"].keys()):
+                rev = tune.revert_recipe(ctx, rid)
+                self.assertEqual(rev["status"], "reverted")
+
+            self.assertEqual(shell_json.read_text(), orig_shell)
+            self.assertFalse(idle_manifest.exists())
+            self.assertFalse(udev_rule.exists())
+            self.assertFalse(wifi_conf.exists())
+            self.assertEqual(tune.status_report(ctx)["applied"], [])
+
+    def test_repo_has_no_symlinks_for_omarchy_plugin_validate(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        symlinks = [
+            p for p in repo_root.rglob("*")
+            if ".git" not in p.parts and p.is_symlink()
+        ]
+        self.assertEqual(symlinks, [], f"Omarchy plugin folders cannot contain symlinks: {symlinks}")
+
+    def test_cli_launcher_smoke(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        launcher = str(repo_root / "omarchy-watts-tune")
+        for args in (
+            ["--help"],
+            ["tune", "--json", "list"],
+            ["tune", "list", "--json"],
+            ["tune", "status", "--json"],
+            ["themes", "--json"],
+            ["display", "--inspect", "--json"],
+            ["visuals", "--inspect", "--json"],
+        ):
+            res = subprocess.run([launcher, *args], text=True, capture_output=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"{args} failed: {res.stderr}")
+            if "--json" in args:
+                json.loads(res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
+

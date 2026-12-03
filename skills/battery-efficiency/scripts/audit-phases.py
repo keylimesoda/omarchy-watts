@@ -16,64 +16,12 @@ import statistics
 import subprocess
 import time
 from pathlib import Path
-
-
-def read_text(path: Path) -> str:
-    try:
-        return path.read_text(errors="replace").strip()
-    except OSError:
-        return ""
-
-
-def discover_system_batteries() -> list[Path]:
-    ps = Path("/sys/class/power_supply")
-    if not ps.is_dir():
-        return []
-    bats = []
-    for d in sorted(ps.iterdir()):
-        if read_text(d / "type") != "Battery":
-            continue
-        if read_text(d / "scope") == "Device":
-            continue
-        if (d / "uevent").is_file():
-            bats.append(d)
-    return bats
+from battery import battery_watts_sample, discover_system_batteries
 
 
 def read_watts(bats: list[Path]) -> float | None:
-    total = 0.0
-    any_discharging = False
-    any_valid = False
-    for d in bats:
-        fields: dict[str, str] = {}
-        for line in read_text(d / "uevent").splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                fields[k] = v
-        if fields.get("POWER_SUPPLY_PRESENT") == "0":
-            continue
-        if fields.get("POWER_SUPPLY_STATUS") != "Discharging":
-            continue
-        any_discharging = True
-        w: float | None = None
-        if "POWER_SUPPLY_POWER_NOW" in fields:
-            try:
-                w = abs(float(fields["POWER_SUPPLY_POWER_NOW"])) / 1e6
-            except ValueError:
-                w = None
-        elif "POWER_SUPPLY_CURRENT_NOW" in fields and "POWER_SUPPLY_VOLTAGE_NOW" in fields:
-            try:
-                w = (
-                    abs(float(fields["POWER_SUPPLY_CURRENT_NOW"]))
-                    * abs(float(fields["POWER_SUPPLY_VOLTAGE_NOW"]))
-                    / 1e12
-                )
-            except ValueError:
-                w = None
-        if w is not None and w >= 0:
-            total += w
-            any_valid = True
-    return round(total, 3) if (any_discharging and any_valid) else None
+    _st, watts = battery_watts_sample(bats)
+    return watts
 
 
 def hypr(*args: str) -> str:

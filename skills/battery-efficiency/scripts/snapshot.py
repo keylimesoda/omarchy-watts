@@ -16,14 +16,16 @@ import statistics
 import subprocess
 import time
 from pathlib import Path
-from platform_inventory import inventory
-
-
-def read_text(path: Path) -> str:
-    try:
-        return path.read_text(errors="replace").strip()
-    except OSError:
-        return ""
+from battery import (
+    battery_metadata,
+    battery_watts_sample,
+    discover_system_batteries,
+    hours_at_watts,
+    parse_uevent,
+    read_text,
+    total_full_wh,
+)
+from platform_inventory import classify_panel, inventory
 
 
 def run_cmd(cmd: list[str], timeout: float = 5.0) -> str:
@@ -31,99 +33,6 @@ def run_cmd(cmd: list[str], timeout: float = 5.0) -> str:
         return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=timeout).strip()
     except (OSError, subprocess.SubprocessError):
         return ""
-
-
-def discover_system_batteries() -> list[Path]:
-    bats: list[Path] = []
-    ps = Path("/sys/class/power_supply")
-    if not ps.is_dir():
-        return bats
-    for d in sorted(ps.iterdir()):
-        if read_text(d / "type") != "Battery":
-            continue
-        if read_text(d / "scope") == "Device":
-            continue
-        if (d / "uevent").is_file():
-            bats.append(d)
-    return bats
-
-
-def parse_uevent(path: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for line in read_text(path).splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            out[k] = v
-    return out
-
-
-def battery_watts_sample(bats: list[Path]) -> tuple[str, float | None]:
-    total = 0.0
-    any_discharging = False
-    any_valid = False
-    fallback_state = ""
-    for d in bats:
-        fields = parse_uevent(d / "uevent")
-        if fields.get("POWER_SUPPLY_PRESENT") == "0":
-            continue
-        status = fields.get("POWER_SUPPLY_STATUS", "")
-        if not fallback_state and status:
-            fallback_state = status
-        if status == "Discharging":
-            any_discharging = True
-            w: float | None = None
-            if "POWER_SUPPLY_POWER_NOW" in fields:
-                try:
-                    w = abs(float(fields["POWER_SUPPLY_POWER_NOW"])) / 1e6
-                except ValueError:
-                    w = None
-            elif "POWER_SUPPLY_CURRENT_NOW" in fields and "POWER_SUPPLY_VOLTAGE_NOW" in fields:
-                try:
-                    w = (
-                        abs(float(fields["POWER_SUPPLY_CURRENT_NOW"]))
-                        * abs(float(fields["POWER_SUPPLY_VOLTAGE_NOW"]))
-                        / 1e12
-                    )
-                except ValueError:
-                    w = None
-            if w is not None and w >= 0:
-                total += w
-                any_valid = True
-    if any_discharging:
-        return "Discharging", (round(total, 3) if any_valid else None)
-    return (fallback_state or "Unknown"), None
-
-
-def battery_metadata(bats: list[Path]) -> list[dict]:
-    items = []
-    for d in bats:
-        f = parse_uevent(d / "uevent")
-        design = f.get("POWER_SUPPLY_ENERGY_FULL_DESIGN") or f.get("POWER_SUPPLY_CHARGE_FULL_DESIGN")
-        full = f.get("POWER_SUPPLY_ENERGY_FULL") or f.get("POWER_SUPPLY_CHARGE_FULL")
-        health = None
-        if design and full:
-            try:
-                if float(design) > 0:
-                    health = round(100.0 * float(full) / float(design), 1)
-            except ValueError:
-                pass
-        items.append(
-            {
-                "name": d.name,
-                "status": f.get("POWER_SUPPLY_STATUS", ""),
-                "capacity_pct": f.get("POWER_SUPPLY_CAPACITY", ""),
-                "cycle_count": f.get("POWER_SUPPLY_CYCLE_COUNT", ""),
-                "design_wh": round(float(f["POWER_SUPPLY_ENERGY_FULL_DESIGN"]) / 1e6, 2)
-                if "POWER_SUPPLY_ENERGY_FULL_DESIGN" in f
-                else None,
-                "full_wh": round(float(f["POWER_SUPPLY_ENERGY_FULL"]) / 1e6, 2)
-                if "POWER_SUPPLY_ENERGY_FULL" in f
-                else None,
-                "health_pct": health,
-                "model": f.get("POWER_SUPPLY_MODEL_NAME", ""),
-            }
-        )
-    return items
 
 
 def proc_cpu_snap() -> dict[str, tuple[str, int]]:
@@ -303,12 +212,8 @@ def omarchy_summary() -> dict:
     return out
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Zero-root laptop battery efficiency snapshot.")
-    parser.add_argument("--seconds", type=int, default=60, help="Sampling window in seconds (default: 60)")
-    parser.add_argument("--json", action="store_true", help="Output raw JSON only")
-    args = parser.parse_args()
-
+def collect_snapshot(seconds: int = 60) -> dict:
+    """Run a zero-root hardware, battery, policy, display, and Omarchy snapshot."""
     bats = discover_system_batteries()
     hz = os.sysconf("SC_CLK_TCK")
 
@@ -317,12 +222,14 @@ def main() -> None:
     watt_samples: list[float] = []
     states: list[str] = []
 
-    for _ in range(max(1, args.seconds)):
+    sample_secs = max(1, seconds)
+    for idx in range(sample_secs):
         st, w = battery_watts_sample(bats)
         states.append(st)
         if w is not None:
             watt_samples.append(w)
-        time.sleep(1)
+        if idx + 1 < sample_secs or sample_secs == 1:
+            time.sleep(1)
 
     snap_b = proc_cpu_snap()
     dt = max(time.monotonic() - t0, 0.001)
@@ -340,32 +247,56 @@ def main() -> None:
         reverse=True,
     )[:15]
 
-    report = {
-        "hardware": hardware_info(),
+    hw = hardware_info()
+    bat_meta = battery_metadata(bats)
+    disp = display_and_leds()
+    edid_lines = [line for p in disp.get("edp_panels", []) for line in p.get("edid_summary", [])]
+    disp["panel_classification"] = classify_panel(edid_lines, hw.get("product", ""))
+    watts_median = round(statistics.median(watt_samples), 2) if watt_samples else None
+    full_wh = total_full_wh(bat_meta)
+
+    return {
+        "hardware": hw,
         "platform_inventory": inventory(),
-        "batteries": battery_metadata(bats),
+        "batteries": bat_meta,
         "sampling": {
             "seconds": round(dt, 2),
             "states": sorted(set(states)),
             "watts_samples": watt_samples,
-            "watts_median": round(statistics.median(watt_samples), 2) if watt_samples else None,
+            "watts_median": watts_median,
             "watts_min": round(min(watt_samples), 2) if watt_samples else None,
             "watts_max": round(max(watt_samples), 2) if watt_samples else None,
+            "total_full_wh": full_wh,
+            "estimated_hours_at_median": hours_at_watts(full_wh, watts_median),
             "top_cpu": top_cpu,
         },
-        "display": display_and_leds(),
+        "display": disp,
         "power_policies": power_policies(),
         "omarchy": omarchy_summary(),
         "diagnostic_tools": {
             tool: bool(shutil.which(tool))
-            for tool in ("powertop", "turbostat", "intel_gpu_top", "gputop", "nvme", "edid-decode", "brightnessctl")
+            for tool in (
+                "powertop",
+                "turbostat",
+                "intel_gpu_top",
+                "gputop",
+                "nvme",
+                "edid-decode",
+                "brightnessctl",
+                "vainfo",
+                "gum",
+            )
         },
     }
 
-    if args.json:
-        print(json.dumps(report, indent=2))
-        return
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Zero-root laptop battery efficiency snapshot.")
+    parser.add_argument("--seconds", type=int, default=60, help="Sampling window in seconds (default: 60)")
+    parser.add_argument("--json", action="store_true", help="Output raw JSON only")
+    args = parser.parse_args()
+
+    report = collect_snapshot(args.seconds)
     print(json.dumps(report, indent=2))
 
 
