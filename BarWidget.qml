@@ -91,13 +91,13 @@ BarWidget {
         if (refW <= low) {
             score = 100
             inZone = true
-            verdictLabel = "Hardware floor"
-            verdictValue = "Reached"
+            verdictLabel = "Target"
+            verdictValue = "Optimal"
         } else if (refW <= high) {
             score = Math.min(99, Math.max(85, Math.round(85 + 14 * (high - refW) / Math.max(0.1, high - low))))
             inZone = true
-            verdictLabel = "Above floor"
-            verdictValue = "+" + I18n.formatNumber(refW - low, 1) + " W"
+            verdictLabel = "Target"
+            verdictValue = "In range"
         } else if (refW <= high + 2.5) {
             score = Math.min(84, Math.max(55, Math.round(84 - 29 * (refW - high) / 2.5)))
             verdictLabel = "Above target"
