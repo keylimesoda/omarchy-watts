@@ -49,11 +49,12 @@ BarWidget {
     }
 
     readonly property string autoDimDescription: {
-        if (!wattsService) return "60s idle → 10% on battery"
+        if (!wattsService) return "Dims after 1 min idle"
         if (!wattsService.hasBacklight) return "No backlight detected"
-        if (!wattsService.idleDimEnabled) return wattsService.idleDimTimeout + "s idle → " + wattsService.idleDimPercent + "%"
-        if (wattsService.onBattery) return "Active · " + wattsService.idleDimTimeout + "s idle → " + wattsService.idleDimPercent + "%"
-        return "Paused on AC"
+        if (wattsService.idleDimEnabled && !wattsService.onBattery) return "Paused on AC"
+        const secs = wattsService.idleDimTimeout
+        const when = secs % 60 === 0 ? (secs / 60) + " min" : secs + "s"
+        return "Dims after " + when + " idle"
     }
 
     // Live efficiency score updated automatically from the rolling 2-minute quiet floor
