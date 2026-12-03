@@ -534,6 +534,53 @@ class DoctorAndTuneTests(unittest.TestCase):
         self.assertIn("ric.idle-dim", by_id["idle-dim-service"]["title"])
         self.assertEqual(by_id["hyprland-vfr"]["severity"], "QUICK_WIN")
 
+    def test_wizard_doctor_cognitive_bridge_and_in_wizard_format(self):
+        import wizard
+
+        # Simulate a healthy laptop with keyboard backlight ON on battery
+        doc = {
+            "analysis": {
+                "summary": {
+                    "laptop": "LENOVO X1",
+                    "cpu": "Intel i5",
+                    "kernel": "7.2",
+                    "panel_type": "ips",
+                    "has_battery": True,
+                    "on_battery": True,
+                    "watts_median": 5.1,
+                    "full_wh": 50.0,
+                    "est_hours": 9.8,
+                    "counts": {"QUICK_WIN": 0, "ADVISORY": 1, "NEEDS_AUDIT": 0, "PASS": 5},
+                    "quick_win_recipes": [],
+                },
+                "findings": [
+                    {
+                        "id": "keyboard-backlight",
+                        "severity": "ADVISORY",
+                        "title": "Keyboard backlight is ON",
+                        "detail": "Turn off on battery.",
+                        "tool": "audit-display.py --keyboard",
+                        "est_impact": "0.3–1.2 W",
+                    }
+                ],
+            }
+        }
+        # In-wizard human output suppresses CLI copy-paste commands
+        wiz_txt = doctor.format_human(doc["analysis"], in_wizard=True)
+        self.assertNotIn("Suggested Next Steps", wiz_txt)
+        self.assertNotIn("Try: omarchy-watts-tune", wiz_txt)
+
+        # Standalone CLI output keeps Suggested Next Steps
+        cli_txt = doctor.format_human(doc["analysis"], in_wizard=False)
+        self.assertIn("Suggested Next Steps", cli_txt)
+
+        # Next actions directly expose selectable keyboard sweep, display curve, share card, menu & quit
+        keys = [k for k, _ in wizard.build_doctor_next_actions(doc)]
+        self.assertEqual(keys[0], "kbd_sweep")
+        self.assertIn("display_sweep", keys)
+        self.assertIn("share_card", keys)
+        self.assertEqual(keys[-2:], ["menu", "quit"])
+
 
 if __name__ == "__main__":
     unittest.main()

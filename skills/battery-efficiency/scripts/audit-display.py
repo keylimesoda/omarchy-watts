@@ -65,6 +65,50 @@ def discover_keyboard_leds(root: Path = Path("/sys/class/leds")) -> list[dict]:
     return items
 
 
+def _set_dpms(state: str) -> None:
+    if not shutil.which("hyprctl"):
+        return
+    res = subprocess.run(["hyprctl", "dispatch", "dpms", state], capture_output=True, text=True)
+    out = (res.stdout or "") + (res.stderr or "")
+    if res.returncode == 0 and "error" not in out.lower() and "hl.dispatch" not in out.lower():
+        return
+    subprocess.run(
+        ["hyprctl", "eval", f'hl.dispatch(hl.dsp.dpms("{state}"))'],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+class _TemporaryStayAwake:
+    """Temporarily enable Omarchy Stay Awake during hands-off sweeps so idle-dim/lock don't interfere."""
+
+    def __init__(self) -> None:
+        self._activated = False
+
+    def __enter__(self) -> "_TemporaryStayAwake":
+        state_file = Path.home() / ".local/state/omarchy/indicators/stay-awake"
+        if shutil.which("omarchy-toggle-idle") and not state_file.exists():
+            res = subprocess.run(
+                ["omarchy-toggle-idle", "stay-awake"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._activated = res.returncode == 0
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        if self._activated and shutil.which("omarchy-toggle-idle"):
+            subprocess.run(
+                ["omarchy-toggle-idle", "allow-idle"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._activated = False
+
+
 def _set_brightness(device: str, raw_value: int) -> None:
     subprocess.run(
         ["brightnessctl", "--quiet", "--device", device, "set", str(max(0, int(raw_value)))],
@@ -199,35 +243,36 @@ def run_brightness_sweep(
     screen_off_res = None
     dpms_off = False
     step_idx = 0
-    try:
-        if include_screen_off and shutil.which("hyprctl"):
-            step_idx += 1
-            print(f"[Step {step_idx}/{total_steps} · screen-off] Turning panel off via Hyprland DPMS...", flush=True)
-            subprocess.run(["hyprctl", "dispatch", "dpms", "off"], check=False, stdout=subprocess.DEVNULL)
-            dpms_off = True
-            screen_off_res = _sample_window(bats, settle_secs, sample_secs)
-            subprocess.run(["hyprctl", "dispatch", "dpms", "on"], check=False, stdout=subprocess.DEVNULL)
-            dpms_off = False
-            print(f"[Step {step_idx}/{total_steps} · screen-off] median={screen_off_res['watts_median']} W", flush=True)
-
-        for pct in steps:
-            step_idx += 1
-            clamped = max(1, min(100, int(pct)))
-            raw = max(1, round(max_brightness * clamped / 100.0))
-            _set_brightness(device, raw)
-            print(f"[Step {step_idx}/{total_steps} · {clamped}%] Settling {settle_secs}s then sampling {sample_secs}s...", flush=True)
-            stats = _sample_window(bats, settle_secs, sample_secs)
-            row = {"pct": clamped, "raw": raw, **stats}
-            points.append(row)
-            print(f"[Step {step_idx}/{total_steps} · {clamped}%] median={stats['watts_median']} W ({stats['samples']} samples)", flush=True)
-    finally:
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        if dpms_off and shutil.which("hyprctl"):
-            subprocess.run(["hyprctl", "dispatch", "dpms", "on"], check=False, stdout=subprocess.DEVNULL)
+    with _TemporaryStayAwake():
         try:
-            _set_brightness(device, original_raw)
-        except (OSError, subprocess.SubprocessError):
-            pass
+            if include_screen_off and shutil.which("hyprctl"):
+                step_idx += 1
+                print(f"[Step {step_idx}/{total_steps} · screen-off] Turning panel off via Hyprland DPMS...", flush=True)
+                _set_dpms("off")
+                dpms_off = True
+                screen_off_res = _sample_window(bats, settle_secs, sample_secs)
+                _set_dpms("on")
+                dpms_off = False
+                print(f"[Step {step_idx}/{total_steps} · screen-off] median={screen_off_res['watts_median']} W", flush=True)
+
+            for pct in steps:
+                step_idx += 1
+                clamped = max(1, min(100, int(pct)))
+                raw = max(1, round(max_brightness * clamped / 100.0))
+                _set_brightness(device, raw)
+                print(f"[Step {step_idx}/{total_steps} · {clamped}%] Settling {settle_secs}s then sampling {sample_secs}s...", flush=True)
+                stats = _sample_window(bats, settle_secs, sample_secs)
+                row = {"pct": clamped, "raw": raw, **stats}
+                points.append(row)
+                print(f"[Step {step_idx}/{total_steps} · {clamped}%] median={stats['watts_median']} W ({stats['samples']} samples)", flush=True)
+        finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            if dpms_off and shutil.which("hyprctl"):
+                _set_dpms("on")
+            try:
+                _set_brightness(device, original_raw)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     summary = summarize_brightness_curve(points, full_wh=full_wh)
     return {
@@ -251,18 +296,19 @@ def run_keyboard_sweep(kbd: dict, settle_secs: int = 20, sample_secs: int = 30) 
     dev = kbd["device"]
     orig = kbd["brightness"]
     mx = kbd["max_brightness"]
-    print(f"Keyboard Backlight Sweep ({dev}): testing off vs max (~{(2 * (settle_secs + sample_secs)) // 60}m)...", flush=True)
+    print(f"Keyboard Backlight Sweep ({dev}): testing off vs max (~{(2 * (settle_secs + sample_secs)) // 60}m {(2 * (settle_secs + sample_secs)) % 60}s)...", flush=True)
     results: dict[str, dict] = {}
-    try:
-        for idx, (label, level) in enumerate((("off", 0), ("max", mx)), 1):
-            _set_brightness(dev, level)
-            print(f"[Keyboard {idx}/2 · {label}] level={level}/{mx}. Settling {settle_secs}s...", flush=True)
-            results[label] = _sample_window(bats, settle_secs, sample_secs)
-    finally:
+    with _TemporaryStayAwake():
         try:
-            _set_brightness(dev, orig)
-        except (OSError, subprocess.SubprocessError):
-            pass
+            for idx, (label, level) in enumerate((("off", 0), ("max", mx)), 1):
+                _set_brightness(dev, level)
+                print(f"[Keyboard {idx}/2 · {label}] level={level}/{mx}. Settling {settle_secs}s...", flush=True)
+                results[label] = _sample_window(bats, settle_secs, sample_secs)
+        finally:
+            try:
+                _set_brightness(dev, orig)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     w_off = results["off"]["watts_median"]
     w_max = results["max"]["watts_median"]
@@ -336,6 +382,7 @@ def main() -> None:
     parser.add_argument("--device", default="", help="Backlight sysfs device name (auto-detected if omitted)")
     parser.add_argument("--include-screen-off", action="store_true", help="Also measure a brief DPMS screen-off step")
     parser.add_argument("--keyboard", action="store_true", help="Also sweep keyboard backlight off vs max")
+    parser.add_argument("--keyboard-only", action="store_true", help="Sweep keyboard backlight off vs max only (skip display curve)")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     args = parser.parse_args()
 
@@ -351,24 +398,32 @@ def main() -> None:
         report: dict = {"inspect": inspect_info, "brightness_sweep": None, "keyboard_sweep": None}
 
         if not args.inspect:
-            target = next((b for b in backlights if b["device"] == args.device), None) if args.device else (backlights[0] if backlights else None)
-            if target is None:
-                print("No internal backlight device found under /sys/class/backlight (try --inspect).", file=sys.stderr)
-                raise SystemExit(1)
-            steps = [int(s.strip()) for s in args.steps.split(",") if s.strip()]
-            report["brightness_sweep"] = run_brightness_sweep(
-                device=target["device"],
-                max_brightness=target["max_brightness"],
-                original_raw=target["brightness"],
-                steps=steps,
-                settle_secs=args.settle_secs,
-                sample_secs=args.sample_secs,
-                include_screen_off=args.include_screen_off,
-            )
-            if args.keyboard and kbds:
+            if args.keyboard_only:
+                if not kbds:
+                    print("No keyboard backlight detected under /sys/class/leds (try --inspect).", file=sys.stderr)
+                    raise SystemExit(1)
                 report["keyboard_sweep"] = run_keyboard_sweep(
                     kbds[0], settle_secs=max(15, args.settle_secs - 5), sample_secs=args.sample_secs
                 )
+            else:
+                target = next((b for b in backlights if b["device"] == args.device), None) if args.device else (backlights[0] if backlights else None)
+                if target is None:
+                    print("No internal backlight device found under /sys/class/backlight (try --inspect).", file=sys.stderr)
+                    raise SystemExit(1)
+                steps = [int(s.strip()) for s in args.steps.split(",") if s.strip()]
+                report["brightness_sweep"] = run_brightness_sweep(
+                    device=target["device"],
+                    max_brightness=target["max_brightness"],
+                    original_raw=target["brightness"],
+                    steps=steps,
+                    settle_secs=args.settle_secs,
+                    sample_secs=args.sample_secs,
+                    include_screen_off=args.include_screen_off,
+                )
+                if args.keyboard and kbds:
+                    report["keyboard_sweep"] = run_keyboard_sweep(
+                        kbds[0], settle_secs=max(15, args.settle_secs - 5), sample_secs=args.sample_secs
+                    )
 
         if args.json:
             print(json.dumps(report, indent=2))

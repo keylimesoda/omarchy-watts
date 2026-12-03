@@ -393,7 +393,7 @@ def _cli_cmd() -> str:
 def _tool_hint(tool: str, cmd: str) -> str:
     mapping = {
         "audit-display.py": f"{cmd} display",
-        "audit-display.py --keyboard": f"{cmd} display --keyboard",
+        "audit-display.py --keyboard": f"{cmd} display --keyboard-only",
         "audit-themes.py": f"{cmd} themes",
         "audit-visuals.py": f"{cmd} visuals",
         "audit-phases.py": f"{cmd} phases --out ~/.local/state/battery-audit/phases",
@@ -447,7 +447,7 @@ def format_share_card(snap: dict, analysis: dict, theme_report: dict | None = No
     return "\n".join(lines)
 
 
-def format_human(analysis: dict) -> str:
+def format_human(analysis: dict, *, in_wizard: bool = False) -> str:
     cmd = _cli_cmd()
     s = analysis["summary"]
     counts = s["counts"]
@@ -485,7 +485,7 @@ def format_human(analysis: dict) -> str:
             impact = f"  [est. {f['est_impact']}]" if f.get("est_impact") else ""
             lines.append(f"  * {f['title']}{impact}")
             lines.append(f"    {f['detail']}")
-            if f.get("recipe"):
+            if not in_wizard and f.get("recipe"):
                 lines.append(f"    Fix: {cmd} tune apply {f['recipe']}")
 
     if advisories:
@@ -497,7 +497,7 @@ def format_human(analysis: dict) -> str:
             impact = f"  [est. {f['est_impact']}]" if f.get("est_impact") else ""
             lines.append(f"  [{tag}] {f['title']}{impact}")
             lines.append(f"          {f['detail']}")
-            if f.get("tool"):
+            if not in_wizard and f.get("tool"):
                 lines.append(f"          Try: {_tool_hint(f['tool'], cmd)}")
 
     if passed:
@@ -506,6 +506,9 @@ def format_human(analysis: dict) -> str:
         lines.append("-" * 74)
         for f in passed:
             lines.append(f"  [OK] {f['title']}")
+
+    if in_wizard:
+        return "\n".join(lines)
 
     recipes = s.get("quick_win_recipes") or []
     lines.append("")
