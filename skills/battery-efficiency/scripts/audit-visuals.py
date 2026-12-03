@@ -18,33 +18,39 @@ import time
 from pathlib import Path
 
 from battery import battery_metadata, battery_watts_sample, discover_system_batteries, hours_gained, total_full_wh
-from platform_inventory import hyprland_visual_options
+from platform_inventory import hyprland_set_option, hyprland_visual_options
 
 
 EFFECT_CATALOG = {
     "blur": {
         "option": "decoration:blur:enabled",
-        "test_value": "false",
+        "test_value": False,
         "meaning": "Disable window transparency blur",
-        "expected_when_active": 1,
+        "expected_when_active": True,
     },
     "animations": {
         "option": "animations:enabled",
-        "test_value": "false",
+        "test_value": False,
         "meaning": "Disable Hyprland window/workspace animations",
-        "expected_when_active": 1,
+        "expected_when_active": True,
     },
     "shadow": {
         "option": "decoration:shadow:enabled",
-        "test_value": "false",
+        "test_value": False,
         "meaning": "Disable window drop shadows",
-        "expected_when_active": 1,
+        "expected_when_active": True,
+    },
+    "dim_inactive": {
+        "option": "decoration:dim_inactive",
+        "test_value": False,
+        "meaning": "Disable inactive window dimming",
+        "expected_when_active": True,
     },
     "vfr": {
         "option": "misc:vfr",
-        "test_value": "true",
+        "test_value": True,
         "meaning": "Enable Variable Frame Rate (stop redrawing static frames)",
-        "expected_when_active": 0,
+        "expected_when_active": False,
     },
 }
 
@@ -65,9 +71,8 @@ def _sample_window(bats: list[Path], settle_secs: int, sample_secs: int, interva
     }
 
 
-def _hypr_set(option: str, value: str) -> bool:
-    res = subprocess.run(["hyprctl", "keyword", option, str(value)], capture_output=True, text=True)
-    return res.returncode == 0
+def _hypr_set(option: str, value: bool | int | str) -> bool:
+    return hyprland_set_option(option, value)
 
 
 def _list_enabled_user_plugins() -> list[dict]:
@@ -139,7 +144,7 @@ def measure_effects(
         for name in effect_names
         if name in EFFECT_CATALOG
         and current.get(EFFECT_CATALOG[name]["option"]) is not None
-        and int(current[EFFECT_CATALOG[name]["option"]]) == EFFECT_CATALOG[name]["expected_when_active"]
+        and bool(current[EFFECT_CATALOG[name]["option"]]) == bool(EFFECT_CATALOG[name]["expected_when_active"])
     ]
     if not active_effects:
         print("None of the requested Hyprland effects are currently active/testable.", flush=True)
@@ -171,7 +176,7 @@ def measure_effects(
                 print(f"[{idx}/{len(active_effects)} · {name}] Measuring candidate ({opt}={spec['test_value']})...", flush=True)
                 cand_w = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
             finally:
-                _hypr_set(opt, str(orig_val))
+                _hypr_set(opt, orig_val)
             print(f"[{idx}/{len(active_effects)} · {name}] Restored {opt}={orig_val}. Verifying baseline...", flush=True)
             base_after = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
             base_avg = (

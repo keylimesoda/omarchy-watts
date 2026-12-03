@@ -463,6 +463,69 @@ class DoctorAndTuneTests(unittest.TestCase):
             if "--json" in args:
                 json.loads(res.stdout)
 
+    def test_omarchy4_compat_idle_dim_bool_vfr_theme_name_and_lua_eval(self):
+        from platform_inventory import classify_panel, hyprland_lua_config_expr
+
+        # Hyprland 0.56+ Lua hl.config expression builder
+        self.assertEqual(
+            hyprland_lua_config_expr("decoration:blur:enabled", False),
+            "hl.config({decoration={blur={enabled=false}}})",
+        )
+        self.assertEqual(
+            hyprland_lua_config_expr("decoration:dim_inactive", True),
+            "hl.config({decoration={dim_inactive=true}})",
+        )
+        self.assertEqual(
+            hyprland_lua_config_expr("animations:enabled", "false"),
+            "hl.config({animations={enabled=false}})",
+        )
+
+        # ThinkPad X1 Nano Innolux IPS panel classification
+        panel = classify_panel(["Manufacturer: CMN", "Alphanumeric Data String: 'P101ZFZ-BH2  '"])
+        self.assertEqual(panel["panel_type"], "ips")
+
+        # Omarchy 4 theme.name file discovery
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sys_themes = root / "sys"
+            (sys_themes / "turbo-pascal").mkdir(parents=True)
+            (sys_themes / "turbo-pascal/colors.toml").write_text('background = "#0000aa"\nforeground = "#ffffff"\n')
+            name_file = root / "theme.name"
+            name_file.write_text("turbo-pascal\n")
+            disc = audit_themes.discover_themes(
+                system_dir=sys_themes,
+                user_dir=root / "user",
+                current_name_path=name_file,
+            )
+            self.assertEqual(disc["active_theme"], "turbo-pascal")
+            self.assertIsNotNone(disc["active_metrics"])
+            self.assertTrue(disc["active_metrics"]["active"])
+
+        # Doctor recognizes any *.idle-dim plugin (e.g., ric.idle-dim) and boolean misc:vfr
+        snap = {
+            "hardware": {"vendor": "LENOVO", "product": "X1", "cpu": "Intel"},
+            "batteries": [{"name": "BAT0", "full_wh": 50.0}],
+            "sampling": {"states": ["Discharging"], "watts_median": 4.2, "total_full_wh": 50.0},
+            "display": {"backlights": [{"device": "intel_backlight", "pct": 30.0}], "keyboard_backlights": []},
+            "power_policies": {"wifi_power_save": {"wlan0": "Power save: on"}, "nvme": [], "powerprofilesctl": "power-saver"},
+            "omarchy": {
+                "idle": {"screensaver": 0, "lock": 180},
+                "user_plugins": [{"id": "ric.idle-dim", "enabled": True, "kinds": ["service"]}],
+            },
+            "platform_inventory": {
+                "hyprland_options": {"misc:vfr": False},
+                "gpu_power": {"hybrid_gpu": False, "active_dgpus": []},
+                "power_services": {"stdout": ""},
+                "amd_platform": {},
+                "acpi_enabled_wakeups": [],
+            },
+        }
+        analysis = doctor.analyze_report(snap)
+        by_id = {f["id"]: f for f in analysis["findings"]}
+        self.assertEqual(by_id["idle-dim-service"]["severity"], "PASS")
+        self.assertIn("ric.idle-dim", by_id["idle-dim-service"]["title"])
+        self.assertEqual(by_id["hyprland-vfr"]["severity"], "QUICK_WIN")
+
 
 if __name__ == "__main__":
     unittest.main()

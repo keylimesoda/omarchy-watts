@@ -145,9 +145,17 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
 
     # 4. Pre-lock idle-dim Omarchy service plugin
     user_plugins = omarchy.get("user_plugins") or []
-    has_idle_dim = any(p.get("id") == "local.idle-dim" and p.get("enabled") for p in user_plugins)
+    idle_dim_plugin = next(
+        (
+            p.get("id")
+            for p in user_plugins
+            if p.get("enabled")
+            and (p.get("id") == "local.idle-dim" or str(p.get("id") or "").endswith(".idle-dim"))
+        ),
+        None,
+    )
     has_backlight = bool(disp.get("backlights"))
-    if has_backlight and not has_idle_dim:
+    if has_backlight and not idle_dim_plugin:
         add(
             "idle-dim-service",
             "QUICK_WIN",
@@ -156,12 +164,12 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
             recipe="idle-dim-service",
             est_impact="1.0–3.0 W during pauses",
         )
-    elif has_idle_dim:
-        add("idle-dim-service", "PASS", "Pre-lock idle dimming (local.idle-dim) is enabled", "Auto-dims internal backlight after idle.")
+    elif idle_dim_plugin:
+        add("idle-dim-service", "PASS", f"Pre-lock idle dimming ({idle_dim_plugin}) is enabled", "Auto-dims internal backlight after idle.")
 
     # 5. Hyprland VFR
     h_opts = pi.get("hyprland_options") or {}
-    if h_opts.get("misc:vfr") == 0:
+    if h_opts.get("misc:vfr") in (0, False):
         add(
             "hyprland-vfr",
             "QUICK_WIN",
@@ -170,7 +178,7 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
             recipe="hyprland-vfr",
             est_impact="1.0–3.0 W",
         )
-    elif h_opts.get("misc:vfr") == 1:
+    elif h_opts.get("misc:vfr") in (1, True):
         add("hyprland-vfr", "PASS", "Hyprland Variable Frame Rate (misc:vfr) is enabled", "Static frames avoid needless GPU wakeups.")
 
     # 6. Power profile

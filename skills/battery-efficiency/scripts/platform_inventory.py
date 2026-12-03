@@ -20,7 +20,7 @@ PCI_VENDORS = {
 }
 
 OLED_TOKENS = ("oled", "amoled", "atna", "sdc4", "len41", "ne140qdm-nx", "b140qan06")
-IPS_TOKENS = ("ips", "lp13", "lp14", "n140", "nv14", "ne13", "ne140wu", "b133", "b140han", "auo", "boe")
+IPS_TOKENS = ("ips", "lp13", "lp14", "n133", "n140", "nv14", "ne13", "ne140wu", "b133", "b140han", "p101zfz", "auo", "boe")
 
 
 def command(args):
@@ -224,6 +224,40 @@ def als_sensors(iio_root: Path = Path("/sys/bus/iio/devices")) -> list[dict]:
     return found
 
 
+def hyprland_lua_config_expr(option: str, value: bool | int | float | str) -> str:
+    """Build an Omarchy/Hyprland 0.56+ Lua `hl.config({...})` expression for a colon-delimited option."""
+    if isinstance(value, bool):
+        lua_val = "true" if value else "false"
+    elif isinstance(value, (int, float)):
+        lua_val = str(value)
+    else:
+        s = str(value).strip()
+        if s.lower() in ("true", "false"):
+            lua_val = s.lower()
+        elif re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+            lua_val = s
+        else:
+            lua_val = json.dumps(s)
+    expr = lua_val
+    for part in reversed(option.split(":")):
+        expr = f"{{{part}={expr}}}"
+    return f"hl.config({expr})"
+
+
+def hyprland_set_option(option: str, value: bool | int | float | str) -> bool:
+    """Set a Hyprland option dynamically on both Omarchy Lua Hyprland (`eval`) and legacy (`keyword`)."""
+    if not shutil.which("hyprctl"):
+        return False
+    str_val = ("true" if value else "false") if isinstance(value, bool) else str(value)
+    kw = command(["hyprctl", "keyword", option, str_val])
+    kw_out = (kw.get("stdout") or "") + (kw.get("stderr") or "")
+    if kw.get("returncode") == 0 and "non-legacy" not in kw_out.lower() and "error" not in kw_out.lower() and "no such option" not in kw_out.lower():
+        return True
+    ev = command(["hyprctl", "eval", hyprland_lua_config_expr(option, value)])
+    ev_out = (ev.get("stdout") or "") + (ev.get("stderr") or "")
+    return ev.get("returncode") == 0 and "error" not in ev_out.lower()
+
+
 def hyprland_visual_options() -> dict:
     """Query key Hyprland efficiency/visual options via hyprctl (zero side effects)."""
     if not shutil.which("hyprctl"):
@@ -242,7 +276,9 @@ def hyprland_visual_options() -> dict:
         if res.get("returncode") == 0 and res.get("stdout"):
             try:
                 parsed = json.loads(res["stdout"])
-                if "int" in parsed:
+                if "bool" in parsed:
+                    out[key] = bool(parsed["bool"])
+                elif "int" in parsed:
                     out[key] = parsed["int"]
                 elif "float" in parsed:
                     out[key] = parsed["float"]

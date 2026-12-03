@@ -18,6 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from platform_inventory import hyprland_set_option
+
 
 IDLE_DIM_MANIFEST = {
     "schemaVersion": 1,
@@ -406,6 +408,18 @@ def apply_recipe(ctx: TuneContext, recipe_id: str) -> dict:
         ctx.write_file(shell_path, json.dumps(data, indent=2) + "\n")
 
     elif recipe_id == "idle-dim-service":
+        if ctx.run_system_cmds and shutil.which("omarchy"):
+            existing = ctx.run(["omarchy", "plugin", "list", "--json"], check=False)
+            if existing and existing.returncode == 0 and existing.stdout.strip():
+                try:
+                    for plug in json.loads(existing.stdout):
+                        pid = str(plug.get("id") or "")
+                        if plug.get("enabled") and pid.endswith(".idle-dim") and pid != "local.idle-dim":
+                            raise RuntimeError(
+                                f"Another idle-dim plugin ('{pid}') is already enabled; skipping local.idle-dim to avoid fighting over brightness."
+                            )
+                except json.JSONDecodeError:
+                    pass
         pdir = ctx.home / ".config/omarchy/plugins/local.idle-dim"
         manifest_path = pdir / "manifest.json"
         service_path = pdir / "Service.qml"
@@ -427,19 +441,28 @@ def apply_recipe(ctx: TuneContext, recipe_id: str) -> dict:
         runtime["previous_profile"] = prev or "balanced"
 
     elif recipe_id == "hyprland-vfr":
+        prev_vfr: bool | int = 0
+        if ctx.run_system_cmds and shutil.which("hyprctl"):
+            res = ctx.run(["hyprctl", "getoption", "misc:vfr", "-j"], check=False)
+            out_txt = ((res.stdout or "") + (res.stderr or "")) if res else ""
+            if not res or res.returncode != 0 or "no such option" in out_txt.lower():
+                raise RuntimeError(
+                    "Hyprland does not expose 'misc:vfr' on this version (VFR is built-in/automatic on Hyprland 0.56+)."
+                )
+            try:
+                parsed = json.loads(res.stdout)
+                if "bool" in parsed:
+                    prev_vfr = bool(parsed["bool"])
+                else:
+                    prev_vfr = parsed.get("int", 0)
+            except json.JSONDecodeError:
+                pass
         conf_path = ctx.home / ".config/hypr/conf.d/zz-omarchy-watts-vfr.conf"
         files.append(ctx.snapshot_file(recipe_id, conf_path))
         ctx.write_file(conf_path, "# Enabled by omarchy-watts (reversible via tune.py revert hyprland-vfr)\nmisc {\n    vfr = true\n}\n")
         if ctx.run_system_cmds and shutil.which("hyprctl"):
-            res = ctx.run(["hyprctl", "getoption", "misc:vfr", "-j"], check=False)
-            prev_vfr = 0
-            if res and res.returncode == 0:
-                try:
-                    prev_vfr = json.loads(res.stdout).get("int", 0)
-                except json.JSONDecodeError:
-                    pass
             runtime["previous_vfr"] = prev_vfr
-            ctx.run(["hyprctl", "keyword", "misc:vfr", "true"], check=False)
+            hyprland_set_option("misc:vfr", True)
 
     elif recipe_id == "wifi-powersave":
         conf_path = ctx.etc_path("etc/NetworkManager/conf.d/zz-wifi-powersave.conf")
@@ -541,7 +564,7 @@ def revert_recipe(ctx: TuneContext, recipe_id: str) -> dict:
     elif recipe_id == "hyprland-vfr":
         prev = runtime.get("previous_vfr")
         if prev is not None and ctx.run_system_cmds and shutil.which("hyprctl"):
-            ctx.run(["hyprctl", "keyword", "misc:vfr", "true" if int(prev) else "false"], check=False)
+            hyprland_set_option("misc:vfr", bool(prev))
     elif recipe_id == "wifi-powersave" and ctx.run_system_cmds:
         if shutil.which("nmcli"):
             ctx.run(["nmcli", "general", "reload"], elevate=True, check=False)

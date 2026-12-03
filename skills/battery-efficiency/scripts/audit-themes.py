@@ -121,17 +121,42 @@ def discover_themes(
     system_dir: Path = Path("/usr/share/omarchy/themes"),
     user_dir: Path | None = None,
     current_link: Path | None = None,
+    current_name_path: Path | None = None,
 ) -> dict:
     """Discover and score Omarchy themes across system and user directories."""
     user_dir = user_dir if user_dir is not None else (Path.home() / ".config/omarchy/themes")
-    current_link = current_link if current_link is not None else (Path.home() / ".config/omarchy/current/theme")
 
     active_name: str | None = None
-    if current_link.is_symlink() or current_link.exists():
-        try:
-            active_name = current_link.resolve().name
-        except OSError:
-            active_name = current_link.name
+    # Explicit current_link (used in tests/overrides) takes precedence; otherwise
+    # check Omarchy 4's ~/.local/state/omarchy/current/theme.name & symlink, then
+    # legacy ~/.config/omarchy/current/theme.
+    if current_link is not None:
+        if current_link.is_symlink() or current_link.exists():
+            try:
+                active_name = current_link.resolve().name
+            except OSError:
+                active_name = current_link.name
+    else:
+        name_path = current_name_path if current_name_path is not None else (Path.home() / ".local/state/omarchy/current/theme.name")
+        if name_path.is_file():
+            try:
+                raw = name_path.read_text(errors="replace").strip()
+                if raw:
+                    active_name = raw
+            except OSError:
+                pass
+        if not active_name:
+            for candidate in (
+                Path.home() / ".local/state/omarchy/current/theme",
+                Path.home() / ".config/omarchy/current/theme",
+            ):
+                if candidate.is_symlink() or candidate.exists():
+                    try:
+                        active_name = candidate.resolve().name
+                    except OSError:
+                        active_name = candidate.name
+                    if active_name:
+                        break
 
     by_name: dict[str, tuple[str, Path]] = {}
     for source, root in (("system", system_dir), ("user", user_dir)):
