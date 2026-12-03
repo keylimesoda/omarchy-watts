@@ -274,7 +274,7 @@ def format_human(report: dict) -> str:
             lines.append(f"{r['name']:<24} {bw:>7} {cw:>7} {sw:>7} {hr:>7}  {r['verdict']}")
         lines.append("")
         lines.append("Tip: Keep 'keep-as-is' effects (practically free); trim only 'high-savings' items.")
-    elif opts:
+    elif opts and os.environ.get("OMARCHY_WATTS_WIZARD") != "1":
         lines.append("")
         lines.append(f"Tip: Unplug AC and test a single effect fast with `{cmd} visuals --effects blur`.")
     return "\n".join(lines)
@@ -284,11 +284,12 @@ def main() -> None:
     import sys
     parser = argparse.ArgumentParser(description="Measure Hyprland visual effects and Omarchy plugin watt tax.")
     parser.add_argument("--inspect", action="store_true", help="Instant read-only inspection (no A/B trials)")
-    parser.add_argument("--effects", default="blur,animations,shadow,vfr",
-                        help="Comma-separated Hyprland effects to test (default: blur,animations,shadow,vfr)")
+    parser.add_argument("--effects", default="blur,animations,shadow,dim_inactive,vfr",
+                        help="Comma-separated Hyprland effects to test (default: blur,animations,shadow,dim_inactive,vfr)")
     parser.add_argument("--plugins", action="store_true", help="Also A/B test enabled third-party Omarchy plugins")
     parser.add_argument("--settle-secs", type=int, default=25)
     parser.add_argument("--sample-secs", type=int, default=45)
+    parser.add_argument("--out", type=Path, default=None, help="Optionally write structured JSON report to this path")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     args = parser.parse_args()
 
@@ -300,18 +301,30 @@ def main() -> None:
             "enabled_user_plugins": _list_enabled_user_plugins(),
         }
         trials: list[dict] = []
+        stay_awake_activated = False
         if not args.inspect:
-            effect_names = [e.strip() for e in args.effects.split(",") if e.strip()]
-            if effect_names:
-                trials.extend(measure_effects(effect_names, settle_secs=args.settle_secs, sample_secs=args.sample_secs))
-            if args.plugins:
-                trials.extend(measure_plugins(settle_secs=args.settle_secs, sample_secs=args.sample_secs))
+            state_file = Path.home() / ".local/state/omarchy/indicators/stay-awake"
+            if shutil.which("omarchy-toggle-idle") and not state_file.exists():
+                res = subprocess.run(["omarchy-toggle-idle", "stay-awake"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stay_awake_activated = res.returncode == 0
+            try:
+                effect_names = [e.strip() for e in args.effects.split(",") if e.strip()]
+                if effect_names:
+                    trials.extend(measure_effects(effect_names, settle_secs=args.settle_secs, sample_secs=args.sample_secs))
+                if args.plugins:
+                    trials.extend(measure_plugins(settle_secs=args.settle_secs, sample_secs=args.sample_secs))
+            finally:
+                if stay_awake_activated and shutil.which("omarchy-toggle-idle"):
+                    subprocess.run(["omarchy-toggle-idle", "allow-idle"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         report = {
             "inspect": inspect_info,
             "trials": trials,
             "scorecard": summarize_visual_budget(trials, full_wh=full_wh) if trials else [],
         }
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n")
         if args.json:
             print(json.dumps(report, indent=2))
         else:

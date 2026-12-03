@@ -609,6 +609,38 @@ class DoctorAndTuneTests(unittest.TestCase):
         self.assertIn("kbd_off", disp_keys)
         self.assertEqual(disp_keys[-1], "keep")
 
+        # Theme live A/B post-actions offer to apply the winning theme
+        theme_ab_report = {
+            "discovered": {"active_theme": "catppuccin-latte", "themes": [{"name": "catppuccin-latte"}, {"name": "matte-black"}]},
+            "recommendations": {"panel": {"panel_type": "oled"}, "top_efficient_themes": [{"name": "matte-black", "oled_power_index": 5.5}]},
+            "live_measurement": {
+                "theme_a": "catppuccin-latte",
+                "theme_b": "matte-black",
+                "delta_b_minus_a_w": -0.85,
+                "estimated_hours_change": 1.4,
+            },
+        }
+        theme_keys = [k for k, _ in wizard.build_theme_post_actions(theme_ab_report, on_battery=True)]
+        self.assertEqual(theme_keys[0], "set_theme:matte-black")
+        self.assertEqual(theme_keys[-1], "keep")
+
+        # Visuals post-actions offer to disable high-savings plugins and apply high-savings Hyprland options
+        vis_report = {
+            "trials": [
+                {"name": "blur", "option": "decoration:blur:enabled", "tested_value": False},
+                {"name": "plugin:demo.cat"},
+            ],
+            "scorecard": [
+                {"name": "plugin:demo.cat", "savings_w": 0.9, "est_hours_gained": 1.2, "verdict": "high-savings"},
+                {"name": "blur", "savings_w": 0.35, "est_hours_gained": 0.5, "verdict": "moderate-savings"},
+                {"name": "shadow", "savings_w": 0.02, "est_hours_gained": 0.0, "verdict": "keep-as-is"},
+            ],
+        }
+        vis_keys = [k for k, _ in wizard.build_visuals_post_actions(vis_report)]
+        self.assertEqual(vis_keys[0], "disable_plugin:demo.cat")
+        self.assertEqual(vis_keys[1], "set_hypr:decoration:blur:enabled:false")
+        self.assertEqual(vis_keys[-1], "keep")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -320,6 +320,11 @@ def measure_live_themes(
     )
     prev_sigterm = signal.signal(signal.SIGTERM, handle_sig)
     results: list[dict] = []
+    stay_awake_activated = False
+    state_file = Path.home() / ".local/state/omarchy/indicators/stay-awake"
+    if shutil.which("omarchy-toggle-idle") and not state_file.exists():
+        res = subprocess.run(["omarchy-toggle-idle", "stay-awake"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stay_awake_activated = res.returncode == 0
     try:
         # A -> B -> A sequence checks for drift and ensures exact restoration.
         for idx, (label, theme_name) in enumerate((("baseline_a", theme_a), ("candidate_b", theme_b), ("verify_a", theme_a)), 1):
@@ -348,6 +353,8 @@ def measure_live_themes(
         signal.signal(signal.SIGTERM, prev_sigterm)
         if restore_target:
             _set_omarchy_theme(restore_target)
+        if stay_awake_activated and shutil.which("omarchy-toggle-idle"):
+            subprocess.run(["omarchy-toggle-idle", "allow-idle"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     w_a1 = results[0]["watts_median"]
     w_b = results[1]["watts_median"]
@@ -418,7 +425,7 @@ def format_human(report: dict) -> str:
             f"(delta: {lm['delta_b_minus_a_w']} W, est. hours change: {lm['estimated_hours_change']} h)"
         )
         lines.append(f"Restored original theme: {lm['restored_theme']}")
-    elif top and active and top[0]["name"] != active["name"] and panel["panel_type"] != "ips":
+    elif top and active and top[0]["name"] != active["name"] and panel["panel_type"] != "ips" and os.environ.get("OMARCHY_WATTS_WIZARD") != "1":
         best_name = top[0]["name"]
         lines.append("")
         lines.append("Try It:")
@@ -436,6 +443,7 @@ def main() -> None:
                         help="Reversibly A/B measure two installed themes on battery (restores original)")
     parser.add_argument("--settle-secs", type=int, default=25)
     parser.add_argument("--sample-secs", type=int, default=45)
+    parser.add_argument("--out", type=Path, default=None, help="Optionally write structured JSON report to this path")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     args = parser.parse_args()
 
@@ -458,6 +466,9 @@ def main() -> None:
             )
 
         report = {"discovered": discovered, "recommendations": recs, "live_measurement": live}
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n")
         if args.json:
             print(json.dumps(report, indent=2))
         else:

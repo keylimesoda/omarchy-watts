@@ -20,6 +20,7 @@ from pathlib import Path
 
 from battery import battery_metadata, battery_watts_sample, discover_system_batteries, hours_at_watts, total_full_wh
 import doctor as doctor_mod
+from platform_inventory import hyprland_set_option
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -470,25 +471,185 @@ def flow_display(plain: bool, on_battery: bool) -> bool:
     return True
 
 
+def _apply_omarchy_theme(name: str) -> bool:
+    if shutil.which("omarchy-theme-set"):
+        return subprocess.run(["omarchy-theme-set", name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    if shutil.which("omarchy"):
+        return subprocess.run(["omarchy", "theme", "set", name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    return False
+
+
+def build_theme_post_actions(report: dict, on_battery: bool) -> list[tuple[str, str]]:
+    """Build actionable post-audit choices from an audit-themes.py JSON report."""
+    actions: list[tuple[str, str]] = []
+    lm = report.get("live_measurement")
+    discovered = report.get("discovered") or {}
+    recs = report.get("recommendations") or {}
+    active = discovered.get("active_theme")
+    panel_type = (recs.get("panel") or {}).get("panel_type", "unknown")
+    top = recs.get("top_efficient_themes") or []
+
+    if isinstance(lm, dict):
+        delta = lm.get("delta_b_minus_a_w")
+        hrs = lm.get("estimated_hours_change")
+        theme_a = lm.get("theme_a")
+        theme_b = lm.get("theme_b")
+        if delta is not None and abs(delta) >= 0.15:
+            winner = theme_b if delta < 0 else theme_a
+            saved = abs(delta)
+            hrs_txt = f" · +{abs(hrs):.1f} h" if hrs is not None else ""
+            if winner and winner != active:
+                actions.append((f"set_theme:{winner}", f"Switch Omarchy theme to '{winner}' now (saved ~{saved:.2f} W{hrs_txt})"))
+    else:
+        if top and active and top[0]["name"] != active and panel_type != "ips":
+            best = top[0]
+            if on_battery:
+                actions.append(
+                    (f"live_pair:{active}:{best['name']}", f"Live A/B test '{active}' vs '{best['name']}' (~3.5 min)")
+                )
+            actions.append(
+                (f"set_theme:{best['name']}", f"Switch to most OLED-efficient theme '{best['name']}' now (OLED Idx {best['oled_power_index']})")
+            )
+        if on_battery and len(discovered.get("themes") or []) >= 2:
+            actions.append(("pick_live_ab", "Pick any two themes for a live A/B battery test (~3.5 min)..."))
+
+    if actions:
+        actions.append(("keep", f"Keep current theme ({active or 'unchanged'}) (← Back)"))
+    return actions
+
+
+def build_visuals_post_actions(report: dict) -> list[tuple[str, str]]:
+    """Build actionable post-sweep choices from an audit-visuals.py JSON report."""
+    actions: list[tuple[str, str]] = []
+    scorecard = report.get("scorecard") or []
+    trials_by_name = {t["name"]: t for t in (report.get("trials") or []) if t.get("name")}
+    for row in scorecard:
+        if row.get("verdict") not in ("high-savings", "moderate-savings"):
+            continue
+        name = row["name"]
+        saved = row.get("savings_w")
+        hrs = row.get("est_hours_gained")
+        meta = f" (saved ~{saved:.2f} W" + (f" · +{hrs:.1f} h" if hrs is not None else "") + ")" if saved is not None else ""
+        if name.startswith("plugin:"):
+            pid = name.split(":", 1)[1]
+            actions.append((f"disable_plugin:{pid}", f"Disable Omarchy plugin '{pid}' now{meta}"))
+        else:
+            trial = trials_by_name.get(name) or {}
+            opt = trial.get("option")
+            test_val = trial.get("tested_value")
+            if opt is not None and test_val is not None:
+                actions.append((f"set_hypr:{opt}:{json.dumps(test_val)}", f"Apply '{name}' ({opt}={test_val}) for this session{meta}"))
+    if actions:
+        actions.append(("keep", "Keep all current effects/plugins (← Back)"))
+    return actions
+
+
 def flow_themes(plain: bool, on_battery: bool) -> bool:
-    run_tool("audit-themes.py", [])
-    if not on_battery:
-        print("\n(Tip: unplug AC to unlock live reversible A/B theme watt comparisons.)")
-        return True
-    if confirm("Run a live reversible A/B battery test (~3.5 min) comparing two installed Omarchy themes?", plain=plain):
-        data = capture_tool_json("audit-themes.py", [])
-        themes = ((data or {}).get("discovered") or {}).get("themes") if isinstance(data, dict) else []
-        if not themes or len(themes) < 2:
-            print("Need at least two installed Omarchy themes with colors.toml to run a live A/B test.")
+    with tempfile.TemporaryDirectory(prefix="omarchy-watts-themes-") as tmp:
+        out_path = Path(tmp) / "themes.json"
+        rc = run_tool("audit-themes.py", ["--out", str(out_path)])
+        if rc != 0 or not out_path.is_file():
             return True
-        opts = [(t["name"], f"{t['name']} (OLED index {t['oled_power_index']}, {t['tier']})") for t in themes]
-        a = choose_one("Pick Theme A (baseline):", [*opts, ("back", "← Cancel")], plain=plain)
-        if a in (None, "back"):
+        try:
+            report = json.loads(out_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return True
+
+    actions = build_theme_post_actions(report, on_battery)
+    if not actions:
+        if not on_battery:
+            print("\n(Tip: unplug AC to unlock live reversible A/B theme watt comparisons.)")
+        return True
+
+    themes = (report.get("discovered") or {}).get("themes") or []
+    while True:
+        picked = choose_one("What would you like to do with these themes?", actions, plain=plain)
+        if picked in (None, "keep"):
             return False
-        b = choose_one("Pick Theme B (candidate):", [*[o for o in opts if o[0] != a], ("back", "← Cancel")], plain=plain)
-        if b not in (None, "back"):
-            run_tool("audit-themes.py", ["--measure-live", a, b])
-    return True
+        if picked.startswith("set_theme:"):
+            target = picked.split(":", 1)[1]
+            if _apply_omarchy_theme(target):
+                print(f"Switched Omarchy theme to '{target}'.")
+                return False
+            print(f"Could not switch Omarchy theme to '{target}'.")
+            return True
+        if picked.startswith("live_pair:"):
+            _, a, b = picked.split(":", 2)
+            return _run_live_theme_ab(a, b, plain)
+        if picked == "pick_live_ab":
+            opts = [(t["name"], f"{t['name']} (OLED index {t['oled_power_index']}, {t['tier']})") for t in themes]
+            a = choose_one("Pick Theme A (baseline):", [*opts, ("back", "← Cancel")], plain=plain)
+            if a in (None, "back"):
+                continue
+            b = choose_one("Pick Theme B (candidate):", [*[o for o in opts if o[0] != a], ("back", "← Cancel")], plain=plain)
+            if b in (None, "back"):
+                continue
+            return _run_live_theme_ab(a, b, plain)
+
+
+def _run_live_theme_ab(theme_a: str, theme_b: str, plain: bool) -> bool:
+    with tempfile.TemporaryDirectory(prefix="omarchy-watts-theme-ab-") as tmp:
+        out_path = Path(tmp) / "theme_ab.json"
+        rc = run_tool("audit-themes.py", ["--measure-live", theme_a, theme_b, "--out", str(out_path)])
+        if rc != 0 or not out_path.is_file():
+            return True
+        try:
+            report = json.loads(out_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return True
+
+    actions = build_theme_post_actions(report, on_battery=True)
+    if not actions:
+        return True
+    picked = choose_one("Apply what we measured?", actions, plain=plain)
+    if picked and picked.startswith("set_theme:"):
+        target = picked.split(":", 1)[1]
+        if _apply_omarchy_theme(target):
+            print(f"Switched Omarchy theme to '{target}'.")
+            return False
+        print(f"Could not switch Omarchy theme to '{target}'.")
+        return True
+    return False
+
+
+def _run_visuals_with_actions(tool_args: list[str], plain: bool) -> bool:
+    with tempfile.TemporaryDirectory(prefix="omarchy-watts-vis-") as tmp:
+        out_path = Path(tmp) / "visuals.json"
+        rc = run_tool("audit-visuals.py", [*tool_args, "--out", str(out_path)])
+        if rc != 0 or not out_path.is_file():
+            return True
+        try:
+            report = json.loads(out_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return True
+
+    actions = build_visuals_post_actions(report)
+    if not actions:
+        return True
+
+    while True:
+        picked = choose_one("Apply measured visual/plugin savings?", actions, plain=plain)
+        if picked in (None, "keep"):
+            return False
+        if picked.startswith("disable_plugin:"):
+            pid = picked.split(":", 1)[1]
+            res = subprocess.run(["omarchy", "plugin", "disable", pid], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if res.returncode == 0:
+                print(f"Disabled Omarchy plugin '{pid}' (re-enable anytime: omarchy plugin enable {pid}).")
+                actions = [a for a in actions if a[0] != picked]
+            else:
+                print(f"Could not disable plugin '{pid}': {res.stderr.strip()}")
+        elif picked.startswith("set_hypr:"):
+            _, rest = picked.split(":", 1)
+            opt, raw_val = rest.rsplit(":", 1)
+            val = json.loads(raw_val)
+            if hyprland_set_option(opt, val):
+                print(f"Applied {opt}={val} for this Hyprland session (persisting requires ~/.config/hypr/looknfeel.lua).")
+                actions = [a for a in actions if a[0] != picked]
+            else:
+                print(f"Could not apply {opt}={val}.")
+        if len(actions) <= 1:
+            return False
 
 
 def flow_visuals(plain: bool, on_battery: bool) -> bool:
@@ -508,12 +669,13 @@ def flow_visuals(plain: bool, on_battery: bool) -> bool:
         return False
     if mode == "inspect":
         run_tool("audit-visuals.py", ["--inspect"])
-    elif mode == "blur":
-        run_tool("audit-visuals.py", ["--effects", "blur"])
-    elif mode == "effects":
-        run_tool("audit-visuals.py", [])
-    elif mode == "plugins":
-        run_tool("audit-visuals.py", ["--effects", "", "--plugins"])
+        return True
+    if mode == "blur":
+        return _run_visuals_with_actions(["--effects", "blur"], plain)
+    if mode == "effects":
+        return _run_visuals_with_actions([], plain)
+    if mode == "plugins":
+        return _run_visuals_with_actions(["--effects", "", "--plugins"], plain)
     return True
 
 
