@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from battery import battery_metadata, battery_watts_sample, discover_system_batteries, hours_at_watts, total_full_wh
@@ -122,7 +124,124 @@ def confirm(prompt: str, *, plain: bool = False) -> bool:
 
 def run_tool(script_name: str, args: list[str]) -> int:
     cmd = [sys.executable, str(SCRIPTS_DIR / script_name), *args]
-    return subprocess.run(cmd).returncode
+    env = dict(os.environ, OMARCHY_WATTS_WIZARD="1")
+    return subprocess.run(cmd, env=env).returncode
+
+
+def _apply_brightness_pct(device: str, max_brightness: int, pct: int) -> bool:
+    if not shutil.which("brightnessctl") or max_brightness <= 0:
+        return False
+    raw = max(1, round(max_brightness * max(1, min(100, int(pct))) / 100.0))
+    res = subprocess.run(
+        ["brightnessctl", "--quiet", "--device", device, "set", str(raw)],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return res.returncode == 0
+
+
+def _apply_keyboard_level(device: str, level: int) -> bool:
+    if not shutil.which("brightnessctl"):
+        return False
+    res = subprocess.run(
+        ["brightnessctl", "--quiet", "--device", device, "set", str(max(0, int(level)))],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return res.returncode == 0
+
+
+def build_display_post_actions(report: dict) -> list[tuple[str, str]]:
+    """Build actionable post-sweep choices from an audit-display.py JSON report."""
+    actions: list[tuple[str, str]] = []
+    sweep = report.get("brightness_sweep")
+    if isinstance(sweep, dict):
+        curve = sweep.get("curve") or {}
+        points = curve.get("points") or []
+        rec_pct = curve.get("recommended_pct")
+        if rec_pct is not None:
+            pt = next((p for p in points if int(p.get("pct", -1)) == int(rec_pct)), None)
+            meta = ""
+            if pt and pt.get("watts_median") is not None:
+                hrs = f" · ~{pt['est_hours']:.1f} h" if pt.get("est_hours") is not None else ""
+                meta = f" (measured {pt['watts_median']:.2f} W{hrs})"
+            actions.append((f"set_bright:{int(rec_pct)}", f"Set screen brightness to {int(rec_pct)}% now{meta}"))
+        if points:
+            actions.append(("pick_bright", "Choose another measured brightness level..."))
+
+    ksweep = report.get("keyboard_sweep")
+    if isinstance(ksweep, dict) and ksweep.get("device"):
+        delta = ksweep.get("delta_max_minus_off_w")
+        if (delta is not None and delta >= 0.2) or int(ksweep.get("original_level") or 0) > 0:
+            delta_txt = f" (saves ~{delta:.2f} W vs max)" if delta is not None and delta > 0 else ""
+            actions.append(("kbd_off", f"Turn keyboard backlight OFF now{delta_txt}"))
+
+    if actions:
+        actions.append(("keep", "Keep current brightness settings (← Back)"))
+    return actions
+
+
+def run_display_with_actions(tool_args: list[str], plain: bool) -> bool:
+    """Run audit-display.py streaming progress, then offer to apply measured brightness/keyboard wins."""
+    with tempfile.TemporaryDirectory(prefix="omarchy-watts-disp-") as tmp:
+        out_path = Path(tmp) / "display.json"
+        rc = run_tool("audit-display.py", [*tool_args, "--out", str(out_path)])
+        if rc != 0 or not out_path.is_file():
+            return True
+        try:
+            report = json.loads(out_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return True
+
+    actions = build_display_post_actions(report)
+    if not actions:
+        return True
+
+    sweep = report.get("brightness_sweep") or {}
+    ksweep = report.get("keyboard_sweep") or {}
+    points = (sweep.get("curve") or {}).get("points") or []
+
+    while True:
+        picked = choose_one("Apply what we measured?", actions, plain=plain)
+        if picked in (None, "keep"):
+            return False
+        if picked.startswith("set_bright:"):
+            pct = int(picked.split(":", 1)[1])
+            dev = sweep.get("device") or ""
+            mx = int(sweep.get("max_brightness") or 0)
+            if _apply_brightness_pct(dev, mx, pct):
+                print(f"Set {dev} brightness to {pct}%.")
+                actions = [a for a in actions if a[0] != picked]
+            else:
+                print(f"Could not set brightness on {dev}.")
+        elif picked == "pick_bright":
+            step_opts = []
+            for p in points:
+                pct = int(p["pct"])
+                hrs = f" · ~{p['est_hours']:.1f} h" if p.get("est_hours") is not None else ""
+                step_opts.append((str(pct), f"{pct}%  —  {p['watts_median']:.2f} W{hrs}"))
+            step_opts.append(("back", "← Back"))
+            chosen = choose_one("Pick screen brightness level to apply now:", step_opts, plain=plain)
+            if chosen not in (None, "back"):
+                dev = sweep.get("device") or ""
+                mx = int(sweep.get("max_brightness") or 0)
+                if _apply_brightness_pct(dev, mx, int(chosen)):
+                    print(f"Set {dev} brightness to {chosen}%.")
+                else:
+                    print(f"Could not set brightness on {dev}.")
+        elif picked == "kbd_off":
+            dev = ksweep.get("device") or ""
+            if _apply_keyboard_level(dev, 0):
+                print(f"Turned keyboard backlight ({dev}) OFF.")
+                actions = [a for a in actions if a[0] != "kbd_off"]
+            else:
+                print(f"Could not adjust keyboard backlight ({dev}).")
+        if len(actions) <= 1:
+            return False
 
 
 def capture_tool_json(script_name: str, args: list[str]) -> dict | list | None:
@@ -220,11 +339,11 @@ def flow_doctor(plain: bool) -> str:
                 flow_quick_wins(plain, doc=doc)
                 return "menu"
         elif picked == "kbd_sweep":
-            run_tool("audit-display.py", ["--keyboard-only"])
-            pause(plain)
+            if run_display_with_actions(["--keyboard-only"], plain):
+                pause(plain)
         elif picked == "display_sweep":
-            run_tool("audit-display.py", [])
-            pause(plain)
+            if run_display_with_actions([], plain):
+                pause(plain)
         elif picked == "themes":
             if flow_themes(plain, bool((analysis.get("summary") or {}).get("on_battery"))):
                 pause(plain)
@@ -341,12 +460,13 @@ def flow_display(plain: bool, on_battery: bool) -> bool:
         return False
     if mode == "inspect":
         run_tool("audit-display.py", ["--inspect"])
-    elif mode == "kbd_only":
-        run_tool("audit-display.py", ["--keyboard-only"])
-    elif mode == "sweep":
-        run_tool("audit-display.py", [])
-    elif mode == "sweep_kbd":
-        run_tool("audit-display.py", ["--keyboard"])
+        return True
+    if mode == "kbd_only":
+        return run_display_with_actions(["--keyboard-only"], plain)
+    if mode == "sweep":
+        return run_display_with_actions([], plain)
+    if mode == "sweep_kbd":
+        return run_display_with_actions(["--keyboard"], plain)
     return True
 
 

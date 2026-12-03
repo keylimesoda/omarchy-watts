@@ -581,6 +581,34 @@ class DoctorAndTuneTests(unittest.TestCase):
         self.assertIn("share_card", keys)
         self.assertEqual(keys[-2:], ["menu", "quit"])
 
+        # Display post-sweep actions let the user apply the measured knee & turn off keyboard LED
+        disp_report = {
+            "brightness_sweep": {
+                "device": "intel_backlight",
+                "max_brightness": 19393,
+                "curve": {
+                    "recommended_pct": 60,
+                    "non_monotonic": True,
+                    "points": [
+                        {"pct": 35, "watts_median": 4.81, "est_hours": 10.6},
+                        {"pct": 60, "watts_median": 5.17, "est_hours": 9.8},
+                        {"pct": 85, "watts_median": 6.31, "est_hours": 8.1},
+                    ],
+                },
+            },
+            "keyboard_sweep": {
+                "device": "tpacpi::kbd_backlight",
+                "original_level": 1,
+                "delta_max_minus_off_w": 1.44,
+            },
+        }
+        disp_actions = wizard.build_display_post_actions(disp_report)
+        disp_keys = [k for k, _ in disp_actions]
+        self.assertEqual(disp_keys[0], "set_bright:60")
+        self.assertIn("pick_bright", disp_keys)
+        self.assertIn("kbd_off", disp_keys)
+        self.assertEqual(disp_keys[-1], "keep")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -183,6 +183,8 @@ def summarize_brightness_curve(points: list[dict], full_wh: float | None = None)
     span_watts = round(valid[-1]["watts_median"] - valid[0]["watts_median"], 2) if len(valid) >= 2 else 0.0
     positive_slopes = [s for s in slopes if s["w_per_10pct"] > 0]
     knee = max(positive_slopes, key=lambda s: s["w_per_10pct"]) if positive_slopes else None
+    non_monotonic = any(s["delta_watts"] < -0.25 for s in slopes)
+    recommended_pct = int(knee["from_pct"]) if (knee and knee["delta_watts"] >= 0.25) else None
 
     rec = None
     if knee and knee["delta_watts"] >= 0.25:
@@ -203,6 +205,8 @@ def summarize_brightness_curve(points: list[dict], full_wh: float | None = None)
         "span_watts": span_watts,
         "full_wh": full_wh,
         "knee": knee,
+        "recommended_pct": recommended_pct,
+        "non_monotonic": non_monotonic,
         "recommendation": rec,
     }
 
@@ -323,9 +327,24 @@ def run_keyboard_sweep(kbd: dict, settle_secs: int = 20, sample_secs: int = 30) 
     }
 
 
-def format_human(report: dict) -> str:
+def _has_idle_dim_plugin() -> bool:
+    if not shutil.which("omarchy"):
+        return False
+    try:
+        out = subprocess.check_output(["omarchy", "plugin", "list", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=4)
+        for p in json.loads(out):
+            pid = str(p.get("id") or "")
+            if p.get("enabled") and (pid == "local.idle-dim" or pid.endswith(".idle-dim")):
+                return True
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        pass
+    return False
+
+
+def format_human(report: dict, *, in_wizard: bool = False) -> str:
     import os
     cmd = os.environ.get("OMARCHY_WATTS_CMD") or "omarchy-watts-tune"
+    in_wizard = in_wizard or (os.environ.get("OMARCHY_WATTS_WIZARD") == "1")
     lines: list[str] = ["Display & Backlight Power Profile", "=" * 68]
     insp = report.get("inspect", {})
     for bl in insp.get("backlights", []):
@@ -357,8 +376,11 @@ def format_human(report: dict) -> str:
         if curve.get("recommendation"):
             lines.append("")
             lines.append(f"Takeaway: {curve['recommendation']}")
-        lines.append(f"Next step: Automate idle dimming with `{cmd} tune apply idle-dim-service`.")
-    elif insp.get("backlights"):
+        if curve.get("non_monotonic"):
+            lines.append("Note: Higher brightness read lower than a dimmer step — background CPU/network activity drifted during the sweep.")
+        if not in_wizard and not _has_idle_dim_plugin():
+            lines.append(f"Next step: Automate idle dimming with `{cmd} tune apply idle-dim-service`.")
+    elif insp.get("backlights") and not in_wizard and not report.get("keyboard_sweep"):
         lines.append("")
         lines.append(f"Tip: Unplug AC and run `{cmd} display` to map your screen's watts-vs-brightness curve.")
 
@@ -383,6 +405,7 @@ def main() -> None:
     parser.add_argument("--include-screen-off", action="store_true", help="Also measure a brief DPMS screen-off step")
     parser.add_argument("--keyboard", action="store_true", help="Also sweep keyboard backlight off vs max")
     parser.add_argument("--keyboard-only", action="store_true", help="Sweep keyboard backlight off vs max only (skip display curve)")
+    parser.add_argument("--out", type=Path, default=None, help="Optionally write structured JSON report to this path")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     args = parser.parse_args()
 
@@ -425,6 +448,9 @@ def main() -> None:
                         kbds[0], settle_secs=max(15, args.settle_secs - 5), sample_secs=args.sample_secs
                     )
 
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n")
         if args.json:
             print(json.dumps(report, indent=2))
         else:
