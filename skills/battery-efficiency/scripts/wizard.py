@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Interactive TUI wizard composing the single-purpose omarchy-watts tools.
+"""Guided, plain-English battery optimization walkthrough for Omarchy.
 
-Uses `gum` when installed (matching Omarchy's native TUI style) and falls back
-cleanly to standard terminal prompts. Every action delegates directly to one of
-the standalone single-purpose scripts (doctor.py, tune.py, audit-display.py,
-audit-themes.py, audit-visuals.py, audit-phases.py).
+Designed around progressive disclosure and human mental models:
+  1. Auto-checks the laptop on launch (no "would you like to scan?" gate).
+  2. Reports battery life in hours with plain-English takeaways.
+  3. Surfaces only the safe, reversible fixes relevant to THIS laptop.
+  4. Closes every measurement loop with "Want me to apply what we learned?".
+  5. Tucks deeper audits and rollback cleanly out of the main path.
+
+Every action delegates to the standalone single-purpose scripts (doctor.py,
+tune.py, audit-display.py, audit-themes.py, audit-visuals.py, audit-phases.py).
 """
 
 from __future__ import annotations
@@ -26,22 +31,107 @@ from platform_inventory import hyprland_set_option
 SCRIPTS_DIR = Path(__file__).resolve().parent
 
 
+# Plain-English translations of technical recipe & finding IDs.
+PLAIN_RECIPES: dict[str, tuple[str, str]] = {
+    "wifi-powersave": ("Turn on Wi-Fi power saving", "Saves ~1–2 W when Wi-Fi is idle"),
+    "nvme-runtime-pm": ("Let your SSD sleep when idle", "Saves ~0.2–0.8 W without affecting speed"),
+    "omarchy-idle": ("Turn off animated screensaver & lock after 3 min", "Stops the screen from staying awake during breaks"),
+    "idle-dim-service": ("Auto-dim your screen after 1 min idle", "Dims to 10% during pauses; restores when you move"),
+    "power-profile-saver": ("Switch to Battery Saver mode", "Saves ~0.5–2 W with lower background CPU draw"),
+    "hyprland-vfr": ("Enable Variable Frame Rate", "Stops redrawing static desktop frames"),
+    "nmi-watchdog": ("Disable kernel lockup watchdog (advanced)", "Small wakeup reduction; disables hard-lockup detection"),
+}
+
+PLAIN_HEALTHY: dict[str, str] = {
+    "wifi-powersave": "Wi-Fi power saving",
+    "nvme-runtime-pm": "SSD sleep",
+    "omarchy-idle": "Idle lock timers",
+    "idle-dim-service": "Screen auto-dim",
+    "power-profile-saver": "Battery Saver",
+    "hyprland-vfr": "Variable Frame Rate",
+    "hybrid-dgpu-active": "Dedicated GPU sleeping",
+    "amd-pstate-mode": "CPU power scaling",
+}
+
+
 def _has_gum(plain: bool) -> bool:
     return (not plain) and sys.stdin.isatty() and sys.stdout.isatty() and bool(shutil.which("gum"))
 
 
-def _power_banner() -> tuple[str, bool]:
-    """Return a concise one-line power orientation banner and whether battery is discharging."""
-    bats = discover_system_batteries()
-    if not bats:
-        return "Power: No system battery detected (static checks & recipes only)", False
-    st, watts = battery_watts_sample(bats)
-    full_wh = total_full_wh(battery_metadata(bats))
-    if st == "Discharging" and watts is not None:
-        hrs = hours_at_watts(full_wh, watts)
-        hrs_txt = f" (~{hrs:.1f} h on {full_wh} Wh)" if hrs is not None else ""
-        return f"Power: On battery — {watts:.2f} W live{hrs_txt}", True
-    return f"Power: {st or 'AC connected'} — static triage & fixes work now; unplug AC for live watt sweeps", False
+def _clear_screen(plain: bool) -> None:
+    if not plain and sys.stdout.isatty():
+        sys.stdout.write("\x1b[2J\x1b[H")
+        sys.stdout.flush()
+
+
+def _render_card(title: str, body_lines: list[str], *, plain: bool = False, subtitle: str = "") -> None:
+    """Render a clean bordered summary card using gum style (or clean ASCII in --plain)."""
+    content_lines = [title]
+    if subtitle:
+        content_lines.append(subtitle)
+    if body_lines:
+        content_lines.append("")
+        content_lines.extend(body_lines)
+    text = "\n".join(content_lines)
+
+    if _has_gum(plain):
+        subprocess.run(
+            [
+                "gum",
+                "style",
+                "--border",
+                "rounded",
+                "--padding",
+                "1 2",
+                "--margin",
+                "0 0 1 0",
+                "--width",
+                "68",
+                text,
+            ],
+            check=False,
+        )
+        return
+
+    print("")
+    print(title)
+    if subtitle:
+        print(subtitle)
+    print("-" * 64)
+    for ln in body_lines:
+        print(ln)
+    print("")
+
+
+def _spin_run_json(title: str, script_name: str, args: list[str], *, plain: bool = False) -> dict | list | None:
+    """Run a script with a live gum spinner while capturing its JSON output via a temp file."""
+    with tempfile.TemporaryDirectory(prefix="omarchy-watts-spin-") as tmp:
+        out_file = Path(tmp) / "out.json"
+        cmd = [sys.executable, str(SCRIPTS_DIR / script_name), *args, "--json"]
+        if _has_gum(plain):
+            wrapper = (
+                "import pathlib, subprocess, sys; "
+                "p = subprocess.run(sys.argv[2:], capture_output=True, text=True); "
+                "pathlib.Path(sys.argv[1]).write_text(p.stdout); "
+                "raise SystemExit(p.returncode)"
+            )
+            res = subprocess.run(
+                ["gum", "spin", "--spinner", "dot", "--title", title, "--", sys.executable, "-c", wrapper, str(out_file), *cmd],
+                check=False,
+            )
+            if res.returncode != 0 or not out_file.is_file():
+                return None
+            raw = out_file.read_text()
+        else:
+            print(title, flush=True)
+            res = subprocess.run(cmd, text=True, capture_output=True)
+            if res.returncode != 0:
+                return None
+            raw = res.stdout
+        try:
+            return json.loads(raw) if raw.strip() else None
+        except json.JSONDecodeError:
+            return None
 
 
 def choose_one(prompt: str, options: list[tuple[str, str]], *, plain: bool = False) -> str | None:
@@ -61,7 +151,7 @@ def choose_one(prompt: str, options: list[tuple[str, str]], *, plain: bool = Fal
     for i, (_key, label) in enumerate(options, 1):
         print(f"  {i}) {label}")
     try:
-        raw = input(f"Select [1-{len(options)}, Enter to cancel]: ").strip()
+        raw = input(f"Select [1-{len(options)}, Enter to go back]: ").strip()
     except (EOFError, KeyboardInterrupt):
         return None
     if not raw or raw == "0":
@@ -95,7 +185,7 @@ def choose_many(prompt: str, options: list[tuple[str, str]], *, plain: bool = Fa
     for i, (_key, label) in enumerate(options, 1):
         print(f"  {i}) {label}")
     try:
-        raw = input("Enter comma-separated numbers (or blank to cancel): ").strip()
+        raw = input("Enter comma-separated numbers (or Enter to cancel): ").strip()
     except (EOFError, KeyboardInterrupt):
         return []
     if not raw:
@@ -123,37 +213,180 @@ def confirm(prompt: str, *, plain: bool = False) -> bool:
     return ans in ("y", "yes")
 
 
+def pause(plain: bool, msg: str = "Press Enter to continue...") -> None:
+    if sys.stdin.isatty():
+        try:
+            input(f"\n{msg}")
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+
 def run_tool(script_name: str, args: list[str]) -> int:
     cmd = [sys.executable, str(SCRIPTS_DIR / script_name), *args]
     env = dict(os.environ, OMARCHY_WATTS_WIZARD="1")
     return subprocess.run(cmd, env=env).returncode
 
 
-def _apply_brightness_pct(device: str, max_brightness: int, pct: int) -> bool:
-    if not shutil.which("brightnessctl") or max_brightness <= 0:
-        return False
-    raw = max(1, round(max_brightness * max(1, min(100, int(pct))) / 100.0))
-    res = subprocess.run(
-        ["brightnessctl", "--quiet", "--device", device, "set", str(raw)],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    return res.returncode == 0
+def capture_tool_json(script_name: str, args: list[str]) -> dict | list | None:
+    cmd = [sys.executable, str(SCRIPTS_DIR / script_name), *args, "--json"]
+    res = subprocess.run(cmd, text=True, capture_output=True)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
 
 
-def _apply_keyboard_level(device: str, level: int) -> bool:
-    if not shutil.which("brightnessctl"):
-        return False
-    res = subprocess.run(
-        ["brightnessctl", "--quiet", "--device", device, "set", str(max(0, int(level)))],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    return res.returncode == 0
+# ---------------------------------------------------------------------------
+# Pure UX decision helpers (unit-tested)
+# ---------------------------------------------------------------------------
+
+def human_recipe_label(recipe_id: str, fallback: str = "") -> str:
+    if recipe_id in PLAIN_RECIPES:
+        return PLAIN_RECIPES[recipe_id][0]
+    return fallback or recipe_id
+
+
+def summarize_human_status(doc: dict) -> dict:
+    """Turn a doctor JSON payload into a calm, plain-English status overview."""
+    analysis = doc.get("analysis") or {}
+    summary = analysis.get("summary") or {}
+    findings = analysis.get("findings") or []
+    snap = doc.get("snapshot") or {}
+
+    on_battery = bool(summary.get("on_battery"))
+    has_battery = bool(summary.get("has_battery", True))
+    watts = summary.get("watts_median")
+    est_hours = summary.get("est_hours")
+    full_wh = summary.get("full_wh")
+    quick_wins = [f for f in findings if f.get("severity") == "QUICK_WIN"]
+    recipes = summary.get("quick_win_recipes") or []
+
+    # Human verdict headline
+    if not has_battery:
+        headline = "No laptop battery detected"
+        subline = "Showing static power-saving settings only."
+    elif not on_battery:
+        headline = "Plugged in — settings check complete"
+        subline = "Unplug anytime to measure real battery hours."
+    elif watts is not None and est_hours is not None:
+        if est_hours >= 8.0 or watts <= 5.5:
+            grade = "Great shape"
+        elif est_hours >= 5.0 or watts <= 8.5:
+            grade = "Good, with room to improve"
+        else:
+            grade = "Draining faster than expected"
+        headline = f"{grade} — ~{est_hours:.1f} hours on a full charge"
+        wh_txt = f" ({full_wh:.0f} Wh battery)" if full_wh else ""
+        subline = f"Currently drawing {watts:.1f} W{wh_txt}"
+    else:
+        headline = "On battery"
+        subline = "Power reading is still settling."
+
+    # Compact list of what's already healthy
+    healthy_tags: list[str] = []
+    for f in findings:
+        if f.get("severity") == "PASS":
+            label = PLAIN_HEALTHY.get(f.get("id", ""))
+            if label and label not in healthy_tags:
+                healthy_tags.append(label)
+
+    # Plain-English attention nudges (beyond recipes)
+    kbds = ((snap.get("display") or {}).get("keyboard_backlights") or [])
+    kbd_on = next((k for k in kbds if str(k.get("brightness", "0")) not in ("0", "")), None)
+
+    open_ids = {f.get("id") for f in findings if f.get("severity") != "PASS"}
+    panel_type = summary.get("panel_type", "unknown")
+
+    body: list[str] = []
+    if healthy_tags:
+        body.append("Already working well:  " + "  ·  ".join(f"✓ {t}" for t in healthy_tags[:5]))
+    if recipes:
+        body.append("")
+        noun = "easy fix" if len(recipes) == 1 else "easy fixes"
+        body.append(f"Found {len(recipes)} {noun} (safe & undoable anytime):")
+        for rid in recipes:
+            label, why = PLAIN_RECIPES.get(rid, (rid, ""))
+            suffix = f" — {why}" if why else ""
+            body.append(f"  • {label}{suffix}")
+    else:
+        body.append("")
+        if kbd_on:
+            body.append("All core power settings look great. One small thing:")
+            body.append("  • Your keyboard backlight is on (uses ~0.3–1.4 W continuously)")
+        elif "hybrid-dgpu-active" in open_ids:
+            body.append("Core settings look good, but your dedicated GPU is staying awake.")
+            body.append("  • That can draw 5–15 W idle — check 'Optimize further' for guidance.")
+        elif "display-brightness" in open_ids:
+            body.append("Core settings look great. Your screen brightness is quite high —")
+            body.append("  • lowering it is the fastest way to add extra hours.")
+        elif "omarchy-theme" in open_ids and panel_type == "oled":
+            body.append("Core settings look great. Since you have an OLED screen,")
+            body.append("  • a darker theme can save extra battery.")
+        else:
+            body.append("Your laptop is already well-tuned — no obvious leaks found.")
+
+    return {
+        "headline": headline,
+        "subline": subline,
+        "body": body,
+        "recipes": recipes,
+        "quick_wins": quick_wins,
+        "healthy_tags": healthy_tags,
+        "kbd_on": kbd_on,
+        "has_kbd": bool(kbds),
+        "panel_type": panel_type,
+        "on_battery": on_battery,
+        "open_ids": open_ids,
+    }
+
+
+def build_home_actions(status: dict, applied_count: int = 0) -> list[tuple[str, str]]:
+    """Build a calm, 3–4 choice home prompt tailored to what this laptop actually needs."""
+    actions: list[tuple[str, str]] = []
+    recipes = status["recipes"]
+
+    if recipes:
+        if len(recipes) == 1:
+            lbl = human_recipe_label(recipes[0])
+            actions.append(("apply_all", f"{lbl} (Recommended · undoable)"))
+        else:
+            actions.append(("apply_all", f"Apply all {len(recipes)} easy fixes (Recommended · undoable)"))
+            actions.append(("pick_fixes", "Let me pick which fixes to apply"))
+    else:
+        if status.get("kbd_on"):
+            actions.append(("kbd_off_now", "Turn off keyboard backlight now (instant)"))
+        else:
+            actions.append(("done", "Done — everything looks great"))
+
+    if status.get("panel_type") == "oled" and "omarchy-theme" in status.get("open_ids", set()):
+        actions.append(("themes", "Try a darker theme for your OLED screen"))
+
+    actions.append(("deeper", "Optimize further (brightness, animations, themes, plugins)..."))
+
+    manage_lbl = f"Undo or review changes ({applied_count} applied) / Share card" if applied_count > 0 else "View technical details or share summary card"
+    actions.append(("manage", manage_lbl))
+
+    if not any(k == "done" for k, _ in actions):
+        actions.append(("done", "Done"))
+    return actions
+
+
+# Keep backwards-compatible helper used by tests & post-sweep flows
+def build_doctor_next_actions(doc: dict) -> list[tuple[str, str]]:
+    status = summarize_human_status(doc)
+    actions: list[tuple[str, str]] = []
+    if status["recipes"]:
+        actions.append(("apply_quick_wins", f"Apply {len(status['recipes'])} easy fix(es) (Recommended)"))
+    if status.get("kbd_on") and status["on_battery"]:
+        actions.append(("kbd_sweep", "Measure keyboard backlight cost (~1.5 min)"))
+    if status["on_battery"]:
+        actions.append(("display_sweep", "Find your screen's sweet-spot brightness (~5 min)"))
+    actions.append(("share_card", "Share hardware summary card"))
+    actions.append(("menu", "← Back"))
+    actions.append(("quit", "Done"))
+    return actions
 
 
 def build_display_post_actions(report: dict) -> list[tuple[str, str]]:
@@ -168,315 +401,22 @@ def build_display_post_actions(report: dict) -> list[tuple[str, str]]:
             pt = next((p for p in points if int(p.get("pct", -1)) == int(rec_pct)), None)
             meta = ""
             if pt and pt.get("watts_median") is not None:
-                hrs = f" · ~{pt['est_hours']:.1f} h" if pt.get("est_hours") is not None else ""
-                meta = f" (measured {pt['watts_median']:.2f} W{hrs})"
+                hrs = f" · ~{pt['est_hours']:.1f} hrs" if pt.get("est_hours") is not None else ""
+                meta = f" ({pt['watts_median']:.1f} W{hrs})"
             actions.append((f"set_bright:{int(rec_pct)}", f"Set screen brightness to {int(rec_pct)}% now{meta}"))
         if points:
-            actions.append(("pick_bright", "Choose another measured brightness level..."))
+            actions.append(("pick_bright", "Pick a different brightness level from the table..."))
 
     ksweep = report.get("keyboard_sweep")
     if isinstance(ksweep, dict) and ksweep.get("device"):
         delta = ksweep.get("delta_max_minus_off_w")
         if (delta is not None and delta >= 0.2) or int(ksweep.get("original_level") or 0) > 0:
-            delta_txt = f" (saves ~{delta:.2f} W vs max)" if delta is not None and delta > 0 else ""
-            actions.append(("kbd_off", f"Turn keyboard backlight OFF now{delta_txt}"))
+            delta_txt = f" (saves ~{delta:.1f} W)" if delta is not None and delta > 0 else ""
+            actions.append(("kbd_off", f"Turn keyboard backlight off now{delta_txt}"))
 
     if actions:
-        actions.append(("keep", "Keep current brightness settings (← Back)"))
+        actions.append(("keep", "Keep my current settings"))
     return actions
-
-
-def run_display_with_actions(tool_args: list[str], plain: bool) -> bool:
-    """Run audit-display.py streaming progress, then offer to apply measured brightness/keyboard wins."""
-    with tempfile.TemporaryDirectory(prefix="omarchy-watts-disp-") as tmp:
-        out_path = Path(tmp) / "display.json"
-        rc = run_tool("audit-display.py", [*tool_args, "--out", str(out_path)])
-        if rc != 0 or not out_path.is_file():
-            return True
-        try:
-            report = json.loads(out_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return True
-
-    actions = build_display_post_actions(report)
-    if not actions:
-        return True
-
-    sweep = report.get("brightness_sweep") or {}
-    ksweep = report.get("keyboard_sweep") or {}
-    points = (sweep.get("curve") or {}).get("points") or []
-
-    while True:
-        picked = choose_one("Apply what we measured?", actions, plain=plain)
-        if picked in (None, "keep"):
-            return False
-        if picked.startswith("set_bright:"):
-            pct = int(picked.split(":", 1)[1])
-            dev = sweep.get("device") or ""
-            mx = int(sweep.get("max_brightness") or 0)
-            if _apply_brightness_pct(dev, mx, pct):
-                print(f"Set {dev} brightness to {pct}%.")
-                actions = [a for a in actions if a[0] != picked]
-            else:
-                print(f"Could not set brightness on {dev}.")
-        elif picked == "pick_bright":
-            step_opts = []
-            for p in points:
-                pct = int(p["pct"])
-                hrs = f" · ~{p['est_hours']:.1f} h" if p.get("est_hours") is not None else ""
-                step_opts.append((str(pct), f"{pct}%  —  {p['watts_median']:.2f} W{hrs}"))
-            step_opts.append(("back", "← Back"))
-            chosen = choose_one("Pick screen brightness level to apply now:", step_opts, plain=plain)
-            if chosen not in (None, "back"):
-                dev = sweep.get("device") or ""
-                mx = int(sweep.get("max_brightness") or 0)
-                if _apply_brightness_pct(dev, mx, int(chosen)):
-                    print(f"Set {dev} brightness to {chosen}%.")
-                else:
-                    print(f"Could not set brightness on {dev}.")
-        elif picked == "kbd_off":
-            dev = ksweep.get("device") or ""
-            if _apply_keyboard_level(dev, 0):
-                print(f"Turned keyboard backlight ({dev}) OFF.")
-                actions = [a for a in actions if a[0] != "kbd_off"]
-            else:
-                print(f"Could not adjust keyboard backlight ({dev}).")
-        if len(actions) <= 1:
-            return False
-
-
-def capture_tool_json(script_name: str, args: list[str]) -> dict | list | None:
-    cmd = [sys.executable, str(SCRIPTS_DIR / script_name), *args, "--json"]
-    res = subprocess.run(cmd, text=True, capture_output=True)
-    if res.returncode != 0 or not res.stdout.strip():
-        return None
-    try:
-        return json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return None
-
-
-def pause(plain: bool) -> None:
-    if sys.stdin.isatty():
-        try:
-            input("\nPress Enter to continue...")
-        except (EOFError, KeyboardInterrupt):
-            pass
-
-
-def build_doctor_next_actions(doc: dict) -> list[tuple[str, str]]:
-    """Build directly executable next-step choices aligned 1-to-1 with doctor findings."""
-    analysis = doc.get("analysis") or {}
-    summary = analysis.get("summary") or {}
-    findings = analysis.get("findings") or []
-    finding_ids = {f.get("id") for f in findings if f.get("severity") != "PASS"}
-    on_battery = bool(summary.get("on_battery"))
-    recipes = summary.get("quick_win_recipes") or []
-
-    actions: list[tuple[str, str]] = []
-    if recipes:
-        joined = ", ".join(recipes)
-        actions.append(("apply_quick_wins", f"Apply Safe Quick Wins ({joined}) — preview & apply with auto-undo"))
-
-    if "keyboard-backlight" in finding_ids and on_battery:
-        actions.append(("kbd_sweep", "Keyboard Backlight Sweep — measure off vs. max (~1.5 min)"))
-
-    if on_battery:
-        if "display-brightness" in finding_ids:
-            actions.append(("display_sweep", "Display Brightness Curve — brightness is high; find your knee (~5 min)"))
-        else:
-            actions.append(("display_sweep", "Display Brightness Curve — find your screen's knee (~5 min)"))
-
-    if "omarchy-theme" in finding_ids:
-        actions.append(("themes", "Omarchy Theme & OLED Auditor — rank themes & live A/B test"))
-
-    if "deep-audit-recommended" in finding_ids and on_battery:
-        actions.append(("phases", "Workspace A/B Isolation — separate visible rendering from idle (~3.5 min)"))
-
-    if on_battery:
-        actions.append(("visuals", "Hyprland Visual Budget & Plugin Tax — keep free eye candy"))
-
-    actions.append(("share_card", "Share Hardware Card — print redacted Markdown baseline"))
-    actions.append(("menu", "← Main Menu"))
-    actions.append(("quit", "Quit"))
-    return actions
-
-
-def flow_doctor(plain: bool) -> str:
-    """Run Battery Doctor and bridge directly into selectable, finding-matched next steps.
-
-    Returns 'quit' if user chose Quit, otherwise 'menu'.
-    """
-    print("\nScanning hardware, policies, and battery (8s)...", flush=True)
-    doc = capture_tool_json("doctor.py", ["--seconds", "8"])
-    if not isinstance(doc, dict) or "analysis" not in doc:
-        print("Could not run Battery Doctor.")
-        pause(plain)
-        return "menu"
-
-    analysis = doc["analysis"]
-    snap = doc.get("snapshot") or {}
-    theme_report = doc.get("themes")
-    print("")
-    print(doctor_mod.format_human(analysis, in_wizard=True))
-
-    actions = build_doctor_next_actions(doc)
-    while True:
-        picked = choose_one("Recommended next step (based on this scan):", actions, plain=plain)
-        if picked in (None, "menu"):
-            return "menu"
-        if picked == "quit":
-            return "quit"
-        if picked == "apply_quick_wins":
-            recipes = (analysis.get("summary") or {}).get("quick_win_recipes") or []
-            if recipes:
-                print("\n--- Dry-Run Plan ---")
-                run_tool("tune.py", ["plan", *recipes])
-                if confirm(f"Apply {len(recipes)} Quick Win(s) with automatic rollback tracking?", plain=plain):
-                    run_tool("tune.py", ["apply", *recipes])
-                    pause(plain)
-                    return "menu"
-            else:
-                flow_quick_wins(plain, doc=doc)
-                return "menu"
-        elif picked == "kbd_sweep":
-            if run_display_with_actions(["--keyboard-only"], plain):
-                pause(plain)
-        elif picked == "display_sweep":
-            if run_display_with_actions([], plain):
-                pause(plain)
-        elif picked == "themes":
-            if flow_themes(plain, bool((analysis.get("summary") or {}).get("on_battery"))):
-                pause(plain)
-        elif picked == "visuals":
-            if flow_visuals(plain, bool((analysis.get("summary") or {}).get("on_battery"))):
-                pause(plain)
-        elif picked == "phases":
-            out_dir = Path.home() / ".local/state/battery-audit/wizard-phases"
-            run_tool(
-                "audit-phases.py",
-                ["--out", str(out_dir), "--active-secs", "45", "--empty-secs", "45", "--restored-secs", "45", "--settle-secs", "25"],
-            )
-            pause(plain)
-        elif picked == "share_card":
-            print("")
-            print(doctor_mod.format_share_card(snap, analysis, theme_report))
-            pause(plain)
-
-
-def flow_quick_wins(plain: bool, doc: dict | None = None) -> bool:
-    if doc is None:
-        print("\nChecking which safe recipes apply to this laptop...", flush=True)
-        doc = capture_tool_json("doctor.py", ["--seconds", "1"])
-
-    recommended_ids: set[str] = set()
-    healthy_ids: set[str] = set()
-    impacts: dict[str, str] = {}
-    h_opts: dict = {}
-    if isinstance(doc, dict):
-        analysis = doc.get("analysis") or {}
-        recommended_ids = set((analysis.get("summary") or {}).get("quick_win_recipes") or [])
-        for f in analysis.get("findings") or []:
-            fid = f.get("id")
-            if f.get("severity") == "PASS" and fid:
-                healthy_ids.add(fid)
-            if f.get("recipe") and f.get("est_impact"):
-                impacts[f["recipe"]] = f["est_impact"]
-        h_opts = ((doc.get("snapshot") or {}).get("platform_inventory") or {}).get("hyprland_options") or {}
-
-    items = capture_tool_json("tune.py", ["list"])
-    if not isinstance(items, list):
-        print("Could not load recipes from tune.py.")
-        return True
-
-    # Filter out recipes already applied in ledger, already healthy on this machine,
-    # or unsupported on this Hyprland version (e.g., misc:vfr on Hyprland 0.56+).
-    actionable = []
-    skipped_healthy = []
-    for item in items:
-        rid = item["id"]
-        if item.get("applied"):
-            continue
-        if rid == "hyprland-vfr" and "misc:vfr" not in h_opts:
-            continue
-        if rid in healthy_ids and rid not in recommended_ids:
-            skipped_healthy.append(rid)
-            continue
-        actionable.append(item)
-
-    if not actionable:
-        print("\nAll applicable Quick Win recipes are already configured or healthy on this laptop!")
-        if skipped_healthy:
-            print(f"Already healthy: {', '.join(skipped_healthy)}")
-        print("Use 'Durability Status, Share Card & Rollback' to inspect or revert applied tweaks.")
-        return True
-
-    if not recommended_ids and skipped_healthy:
-        print(f"\nNo urgent Quick Wins needed (already healthy: {', '.join(skipped_healthy)}).")
-
-    def sort_key(item: dict) -> tuple[int, int, str]:
-        rec_rank = 0 if item["id"] in recommended_ids else 1
-        return (rec_rank, int(item.get("tier", 2)), item["id"])
-
-    actionable.sort(key=sort_key)
-    choices: list[tuple[str, str]] = []
-    for i in actionable:
-        rid = i["id"]
-        if rid in recommended_ids:
-            imp = f", est. {impacts[rid]}" if rid in impacts else ""
-            tag = f"[RECOMMENDED{imp}]"
-        elif int(i.get("tier", 1)) >= 2:
-            tag = "[Opt-in / Advanced]"
-        else:
-            tag = "[Optional]"
-        perm = "root" if i["requires_root"] else "user"
-        choices.append((rid, f"{tag} {rid} ({perm}) — {i['summary']}"))
-
-    picked = choose_many("Select recipes to preview & apply (Space to toggle, Enter to confirm, Esc to cancel):", choices, plain=plain)
-    if not picked:
-        return False
-
-    print("\n--- Dry-Run Plan ---")
-    run_tool("tune.py", ["plan", *picked])
-    if confirm(f"Apply {len(picked)} recipe(s) with automatic rollback tracking?", plain=plain):
-        run_tool("tune.py", ["apply", *picked])
-        return True
-    return False
-
-
-def flow_display(plain: bool, on_battery: bool) -> bool:
-    batt_note = "on battery" if on_battery else "requires unplugging AC"
-    mode = choose_one(
-        "Display Brightness & Keyboard Curve:",
-        [
-            ("inspect", "Instant read-only display, backlight & ambient light sensor check"),
-            ("kbd_only", f"Keyboard backlight sweep only (~1.5 min, {batt_note})"),
-            ("sweep", f"Display brightness power curve sweep (~5 min, {batt_note})"),
-            ("sweep_kbd", f"Display brightness curve + keyboard backlight (~6.5 min, {batt_note})"),
-            ("back", "← Back"),
-        ],
-        plain=plain,
-    )
-    if mode in (None, "back"):
-        return False
-    if mode == "inspect":
-        run_tool("audit-display.py", ["--inspect"])
-        return True
-    if mode == "kbd_only":
-        return run_display_with_actions(["--keyboard-only"], plain)
-    if mode == "sweep":
-        return run_display_with_actions([], plain)
-    if mode == "sweep_kbd":
-        return run_display_with_actions(["--keyboard"], plain)
-    return True
-
-
-def _apply_omarchy_theme(name: str) -> bool:
-    if shutil.which("omarchy-theme-set"):
-        return subprocess.run(["omarchy-theme-set", name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-    if shutil.which("omarchy"):
-        return subprocess.run(["omarchy", "theme", "set", name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-    return False
 
 
 def build_theme_post_actions(report: dict, on_battery: bool) -> list[tuple[str, str]]:
@@ -497,24 +437,20 @@ def build_theme_post_actions(report: dict, on_battery: bool) -> list[tuple[str, 
         if delta is not None and abs(delta) >= 0.15:
             winner = theme_b if delta < 0 else theme_a
             saved = abs(delta)
-            hrs_txt = f" · +{abs(hrs):.1f} h" if hrs is not None else ""
+            hrs_txt = f" · +{abs(hrs):.1f} hrs" if hrs is not None else ""
             if winner and winner != active:
-                actions.append((f"set_theme:{winner}", f"Switch Omarchy theme to '{winner}' now (saved ~{saved:.2f} W{hrs_txt})"))
+                actions.append((f"set_theme:{winner}", f"Switch to '{winner}' now (saved ~{saved:.2f} W{hrs_txt})"))
     else:
         if top and active and top[0]["name"] != active and panel_type != "ips":
             best = top[0]
             if on_battery:
-                actions.append(
-                    (f"live_pair:{active}:{best['name']}", f"Live A/B test '{active}' vs '{best['name']}' (~3.5 min)")
-                )
-            actions.append(
-                (f"set_theme:{best['name']}", f"Switch to most OLED-efficient theme '{best['name']}' now (OLED Idx {best['oled_power_index']})")
-            )
+                actions.append((f"live_pair:{active}:{best['name']}", f"Test '{active}' vs '{best['name']}' on battery (~3.5 min)"))
+            actions.append((f"set_theme:{best['name']}", f"Switch to '{best['name']}' now (most OLED-friendly)"))
         if on_battery and len(discovered.get("themes") or []) >= 2:
-            actions.append(("pick_live_ab", "Pick any two themes for a live A/B battery test (~3.5 min)..."))
+            actions.append(("pick_live_ab", "Compare any two themes on battery (~3.5 min)..."))
 
     if actions:
-        actions.append(("keep", f"Keep current theme ({active or 'unchanged'}) (← Back)"))
+        actions.append(("keep", f"Keep '{active or 'my current theme'}'"))
     return actions
 
 
@@ -529,257 +465,464 @@ def build_visuals_post_actions(report: dict) -> list[tuple[str, str]]:
         name = row["name"]
         saved = row.get("savings_w")
         hrs = row.get("est_hours_gained")
-        meta = f" (saved ~{saved:.2f} W" + (f" · +{hrs:.1f} h" if hrs is not None else "") + ")" if saved is not None else ""
+        meta = f" (saved ~{saved:.2f} W" + (f" · +{hrs:.1f} hrs" if hrs is not None else "") + ")" if saved is not None else ""
         if name.startswith("plugin:"):
             pid = name.split(":", 1)[1]
-            actions.append((f"disable_plugin:{pid}", f"Disable Omarchy plugin '{pid}' now{meta}"))
+            actions.append((f"disable_plugin:{pid}", f"Turn off '{pid}' plugin now{meta}"))
         else:
             trial = trials_by_name.get(name) or {}
             opt = trial.get("option")
             test_val = trial.get("tested_value")
             if opt is not None and test_val is not None:
-                actions.append((f"set_hypr:{opt}:{json.dumps(test_val)}", f"Apply '{name}' ({opt}={test_val}) for this session{meta}"))
+                actions.append((f"set_hypr:{opt}:{json.dumps(test_val)}", f"Turn off {name} for this session{meta}"))
     if actions:
-        actions.append(("keep", "Keep all current effects/plugins (← Back)"))
+        actions.append(("keep", "Keep everything as-is"))
     return actions
 
 
-def flow_themes(plain: bool, on_battery: bool) -> bool:
+# ---------------------------------------------------------------------------
+# Hardware apply helpers
+# ---------------------------------------------------------------------------
+
+def _apply_brightness_pct(device: str, max_brightness: int, pct: int) -> bool:
+    if not shutil.which("brightnessctl") or max_brightness <= 0:
+        return False
+    raw = max(1, round(max_brightness * max(1, min(100, int(pct))) / 100.0))
+    return subprocess.run(
+        ["brightnessctl", "--quiet", "--device", device, "set", str(raw)],
+        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def _apply_keyboard_level(device: str, level: int) -> bool:
+    if not shutil.which("brightnessctl"):
+        return False
+    return subprocess.run(
+        ["brightnessctl", "--quiet", "--device", device, "set", str(max(0, int(level)))],
+        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def _apply_omarchy_theme(name: str) -> bool:
+    if shutil.which("omarchy-theme-set"):
+        return subprocess.run(["omarchy-theme-set", name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    if shutil.which("omarchy"):
+        return subprocess.run(["omarchy", "theme", "set", name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Guided interactive flows
+# ---------------------------------------------------------------------------
+
+def _apply_recipes_flow(recipes: list[str], before_doc: dict, plain: bool) -> dict | None:
+    """Explain fixes in plain English, confirm once, apply, and show Before -> After."""
+    _clear_screen(plain)
+    body = [f"  • {human_recipe_label(r)}" + (f" — {PLAIN_RECIPES[r][1]}" if r in PLAIN_RECIPES else "") for r in recipes]
+    body.append("")
+    body.append("Every change is backed up and can be undone in one click.")
+    _render_card("Ready to apply", body, plain=plain)
+
+    if not confirm(f"Apply {len(recipes)} fix(es) now?", plain=plain):
+        return None
+
+    print("")
+    rc = run_tool("tune.py", ["apply", *recipes])
+    if rc != 0:
+        pause(plain)
+        return None
+
+    # Re-scan quickly so the user sees immediate confirmation (and Before -> After if on battery)
+    after_doc = _spin_run_json("Verifying your new settings (5s)...", "doctor.py", ["--seconds", "5"], plain=plain)
+    if isinstance(after_doc, dict) and "analysis" in after_doc:
+        b_sum = (before_doc.get("analysis") or {}).get("summary") or {}
+        a_sum = (after_doc.get("analysis") or {}).get("summary") or {}
+        lines = [f"Applied {len(recipes)} fix(es) cleanly."]
+        if b_sum.get("watts_median") and a_sum.get("watts_median"):
+            b_h = f" (~{b_sum['est_hours']:.1f} hrs)" if b_sum.get("est_hours") else ""
+            a_h = f" (~{a_sum['est_hours']:.1f} hrs)" if a_sum.get("est_hours") else ""
+            lines.append(f"Before: {b_sum['watts_median']:.1f} W{b_h}  →  Now: {a_sum['watts_median']:.1f} W{a_h}")
+            lines.append("(Tip: let your desktop sit quietly for 30s to see the settled floor on your Watts bar.)")
+        _render_card("Fixes applied", lines, plain=plain)
+        pause(plain)
+        return after_doc
+    pause(plain)
+    return None
+
+
+def _run_display_flow(tool_args: list[str], preflight_msg: str, plain: bool) -> None:
+    if preflight_msg:
+        _clear_screen(plain)
+        _render_card("Before we start", [preflight_msg, "Your screen stays awake automatically and restores when done.", "Press Ctrl+C anytime to cancel safely."], plain=plain)
+        if not confirm("Start measurement now?", plain=plain):
+            return
+        print("")
+
+    with tempfile.TemporaryDirectory(prefix="omarchy-watts-disp-") as tmp:
+        out_path = Path(tmp) / "display.json"
+        rc = run_tool("audit-display.py", [*tool_args, "--out", str(out_path)])
+        if rc != 0 or not out_path.is_file():
+            pause(plain)
+            return
+        try:
+            report = json.loads(out_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            pause(plain)
+            return
+
+    actions = build_display_post_actions(report)
+    if not actions:
+        pause(plain)
+        return
+
+    sweep = report.get("brightness_sweep") or {}
+    ksweep = report.get("keyboard_sweep") or {}
+    points = (sweep.get("curve") or {}).get("points") or []
+
+    while True:
+        picked = choose_one("Want me to apply what we just learned?", actions, plain=plain)
+        if picked in (None, "keep"):
+            return
+        if picked.startswith("set_bright:"):
+            pct = int(picked.split(":", 1)[1])
+            if _apply_brightness_pct(sweep.get("device") or "", int(sweep.get("max_brightness") or 0), pct):
+                print(f"✓ Screen brightness set to {pct}%.")
+                actions = [a for a in actions if a[0] != picked]
+        elif picked == "pick_bright":
+            opts = [
+                (str(int(p["pct"])), f"{int(p['pct'])}%  —  {p['watts_median']:.1f} W" + (f" (~{p['est_hours']:.1f} hrs)" if p.get("est_hours") else ""))
+                for p in points
+            ]
+            opts.append(("back", "← Back"))
+            chosen = choose_one("Choose brightness level:", opts, plain=plain)
+            if chosen not in (None, "back"):
+                if _apply_brightness_pct(sweep.get("device") or "", int(sweep.get("max_brightness") or 0), int(chosen)):
+                    print(f"✓ Screen brightness set to {chosen}%.")
+        elif picked == "kbd_off":
+            if _apply_keyboard_level(ksweep.get("device") or "", 0):
+                print("✓ Keyboard backlight turned off.")
+                actions = [a for a in actions if a[0] != "kbd_off"]
+        if len(actions) <= 1:
+            pause(plain)
+            return
+
+
+def _run_themes_flow(plain: bool, on_battery: bool) -> None:
+    _clear_screen(plain)
     with tempfile.TemporaryDirectory(prefix="omarchy-watts-themes-") as tmp:
         out_path = Path(tmp) / "themes.json"
         rc = run_tool("audit-themes.py", ["--out", str(out_path)])
         if rc != 0 or not out_path.is_file():
-            return True
+            pause(plain)
+            return
         try:
             report = json.loads(out_path.read_text())
         except (OSError, json.JSONDecodeError):
-            return True
+            pause(plain)
+            return
 
     actions = build_theme_post_actions(report, on_battery)
     if not actions:
-        if not on_battery:
-            print("\n(Tip: unplug AC to unlock live reversible A/B theme watt comparisons.)")
-        return True
+        pause(plain)
+        return
 
     themes = (report.get("discovered") or {}).get("themes") or []
     while True:
-        picked = choose_one("What would you like to do with these themes?", actions, plain=plain)
+        picked = choose_one("Theme options:", actions, plain=plain)
         if picked in (None, "keep"):
-            return False
+            return
         if picked.startswith("set_theme:"):
             target = picked.split(":", 1)[1]
             if _apply_omarchy_theme(target):
-                print(f"Switched Omarchy theme to '{target}'.")
-                return False
-            print(f"Could not switch Omarchy theme to '{target}'.")
-            return True
+                print(f"✓ Switched theme to '{target}'.")
+                pause(plain)
+            return
         if picked.startswith("live_pair:"):
             _, a, b = picked.split(":", 2)
-            return _run_live_theme_ab(a, b, plain)
+            _run_live_theme_ab(a, b, plain)
+            return
         if picked == "pick_live_ab":
-            opts = [(t["name"], f"{t['name']} (OLED index {t['oled_power_index']}, {t['tier']})") for t in themes]
-            a = choose_one("Pick Theme A (baseline):", [*opts, ("back", "← Cancel")], plain=plain)
+            opts = [(t["name"], f"{t['name']} (OLED score {t['oled_power_index']})") for t in themes]
+            a = choose_one("First theme:", [*opts, ("back", "← Cancel")], plain=plain)
             if a in (None, "back"):
                 continue
-            b = choose_one("Pick Theme B (candidate):", [*[o for o in opts if o[0] != a], ("back", "← Cancel")], plain=plain)
+            b = choose_one("Second theme:", [*[o for o in opts if o[0] != a], ("back", "← Cancel")], plain=plain)
             if b in (None, "back"):
                 continue
-            return _run_live_theme_ab(a, b, plain)
+            _run_live_theme_ab(a, b, plain)
+            return
 
 
-def _run_live_theme_ab(theme_a: str, theme_b: str, plain: bool) -> bool:
+def _run_live_theme_ab(theme_a: str, theme_b: str, plain: bool) -> None:
+    _clear_screen(plain)
+    _render_card(
+        f"Comparing '{theme_a}' vs '{theme_b}'",
+        ["Takes ~3.5 minutes hands-off. Your original theme is restored automatically."],
+        plain=plain,
+    )
+    if not confirm("Start comparison now?", plain=plain):
+        return
+    print("")
     with tempfile.TemporaryDirectory(prefix="omarchy-watts-theme-ab-") as tmp:
         out_path = Path(tmp) / "theme_ab.json"
         rc = run_tool("audit-themes.py", ["--measure-live", theme_a, theme_b, "--out", str(out_path)])
         if rc != 0 or not out_path.is_file():
-            return True
+            pause(plain)
+            return
         try:
             report = json.loads(out_path.read_text())
         except (OSError, json.JSONDecodeError):
-            return True
+            pause(plain)
+            return
 
     actions = build_theme_post_actions(report, on_battery=True)
     if not actions:
-        return True
-    picked = choose_one("Apply what we measured?", actions, plain=plain)
+        pause(plain)
+        return
+    picked = choose_one("Want me to apply the winning theme?", actions, plain=plain)
     if picked and picked.startswith("set_theme:"):
         target = picked.split(":", 1)[1]
         if _apply_omarchy_theme(target):
-            print(f"Switched Omarchy theme to '{target}'.")
-            return False
-        print(f"Could not switch Omarchy theme to '{target}'.")
-        return True
-    return False
+            print(f"✓ Switched theme to '{target}'.")
+            pause(plain)
 
 
-def _run_visuals_with_actions(tool_args: list[str], plain: bool) -> bool:
-    with tempfile.TemporaryDirectory(prefix="omarchy-watts-vis-") as tmp:
-        out_path = Path(tmp) / "visuals.json"
-        rc = run_tool("audit-visuals.py", [*tool_args, "--out", str(out_path)])
-        if rc != 0 or not out_path.is_file():
-            return True
-        try:
-            report = json.loads(out_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return True
+def _run_visuals_flow(plain: bool, on_battery: bool) -> None:
+    _clear_screen(plain)
+    if not on_battery:
+        _render_card("Desktop effects & plugins", ["Unplug AC power to measure how much battery desktop effects or bar plugins use."], plain=plain)
+        run_tool("audit-visuals.py", ["--inspect"])
+        pause(plain)
+        return
 
-    actions = build_visuals_post_actions(report)
-    if not actions:
-        return True
-
-    while True:
-        picked = choose_one("Apply measured visual/plugin savings?", actions, plain=plain)
-        if picked in (None, "keep"):
-            return False
-        if picked.startswith("disable_plugin:"):
-            pid = picked.split(":", 1)[1]
-            res = subprocess.run(["omarchy", "plugin", "disable", pid], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            if res.returncode == 0:
-                print(f"Disabled Omarchy plugin '{pid}' (re-enable anytime: omarchy plugin enable {pid}).")
-                actions = [a for a in actions if a[0] != picked]
-            else:
-                print(f"Could not disable plugin '{pid}': {res.stderr.strip()}")
-        elif picked.startswith("set_hypr:"):
-            _, rest = picked.split(":", 1)
-            opt, raw_val = rest.rsplit(":", 1)
-            val = json.loads(raw_val)
-            if hyprland_set_option(opt, val):
-                print(f"Applied {opt}={val} for this Hyprland session (persisting requires ~/.config/hypr/looknfeel.lua).")
-                actions = [a for a in actions if a[0] != picked]
-            else:
-                print(f"Could not apply {opt}={val}.")
-        if len(actions) <= 1:
-            return False
-
-
-def flow_visuals(plain: bool, on_battery: bool) -> bool:
-    batt_note = "on battery" if on_battery else "requires unplugging AC"
     mode = choose_one(
-        "Hyprland Visual Budget & Plugin Tax:",
+        "What would you like to test?",
         [
-            ("inspect", "Instant read-only Hyprland visual options & Omarchy plugins"),
-            ("animations", f"Quick single-effect test: animations with automated window motion (~3.5 min, {batt_note})"),
-            ("effects", f"Full active Hyprland effects sweep with automated window motion (~7-10 min, {batt_note})"),
-            ("plugins", f"Measure third-party Omarchy plugins one at a time ({batt_note})"),
+            ("animations", "Test window animations (~3.5 min · opens 2 temp windows to test real motion)"),
+            ("effects", "Test all active desktop effects (~7–10 min · automated motion)"),
+            ("plugins", "Test third-party bar plugins one at a time"),
             ("back", "← Back"),
         ],
         plain=plain,
     )
     if mode in (None, "back"):
-        return False
-    if mode == "inspect":
-        run_tool("audit-visuals.py", ["--inspect"])
-        return True
-    if mode == "animations":
-        return _run_visuals_with_actions(["--effects", "animations"], plain)
-    if mode == "effects":
-        return _run_visuals_with_actions([], plain)
-    if mode == "plugins":
-        return _run_visuals_with_actions(["--effects", "", "--plugins"], plain)
-    return True
+        return
+
+    tool_args = ["--effects", "animations"] if mode == "animations" else ([] if mode == "effects" else ["--effects", "", "--plugins"])
+    with tempfile.TemporaryDirectory(prefix="omarchy-watts-vis-") as tmp:
+        out_path = Path(tmp) / "visuals.json"
+        rc = run_tool("audit-visuals.py", [*tool_args, "--out", str(out_path)])
+        if rc != 0 or not out_path.is_file():
+            pause(plain)
+            return
+        try:
+            report = json.loads(out_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            pause(plain)
+            return
+
+    actions = build_visuals_post_actions(report)
+    if not actions:
+        print("\nEverything tested was practically free — keep your effects!")
+        pause(plain)
+        return
+
+    while True:
+        picked = choose_one("Want me to trim any costly items we found?", actions, plain=plain)
+        if picked in (None, "keep"):
+            return
+        if picked.startswith("disable_plugin:"):
+            pid = picked.split(":", 1)[1]
+            if subprocess.run(["omarchy", "plugin", "disable", pid], check=False, stdout=subprocess.DEVNULL).returncode == 0:
+                print(f"✓ Turned off '{pid}' (re-enable anytime with: omarchy plugin enable {pid}).")
+                actions = [a for a in actions if a[0] != picked]
+        elif picked.startswith("set_hypr:"):
+            _, rest = picked.split(":", 1)
+            opt, raw_val = rest.rsplit(":", 1)
+            if hyprland_set_option(opt, json.loads(raw_val)):
+                print(f"✓ Applied {opt}={json.loads(raw_val)} for this session.")
+                actions = [a for a in actions if a[0] != picked]
+        if len(actions) <= 1:
+            pause(plain)
+            return
 
 
-def flow_status_rollback(plain: bool) -> bool:
-    action = choose_one(
-        "Durability Status, Share Card & Rollback:",
-        [
-            ("status", "Check durability of applied tweaks (tune status)"),
-            ("share", "Share Hardware Card (redacted Markdown baseline)"),
-            ("revert_one", "Revert a specific applied tweak"),
-            ("revert_all", "Revert ALL tweaks tracked by omarchy-watts"),
-            ("back", "← Back"),
-        ],
-        plain=plain,
-    )
-    if action in (None, "back"):
-        return False
-    if action == "status":
-        run_tool("tune.py", ["status"])
-        return True
-    if action == "share":
-        run_tool("doctor.py", ["--seconds", "5", "--share"])
-        return True
-    if action == "revert_one":
+def _flow_optimize_further(status: dict, plain: bool) -> None:
+    on_battery = status["on_battery"]
+    while True:
+        _clear_screen(plain)
+        _render_card(
+            "Optimize further",
+            ["Optional checks to squeeze out extra battery life without giving up comfort."],
+            plain=plain,
+        )
+        opts: list[tuple[str, str]] = []
+        if on_battery:
+            opts.append(("bright_curve", "Find your screen's sweet-spot brightness (~5 min hands-off)"))
+            if status.get("has_kbd"):
+                opts.append(("kbd_sweep", "Measure how much battery your keyboard backlight uses (~1.5 min)"))
+        else:
+            opts.append(("disp_inspect", "Inspect display & backlight levels (unplug for live sweep)"))
+
+        if status.get("panel_type") == "oled":
+            opts.append(("themes", "Compare Omarchy themes for your OLED screen"))
+        else:
+            opts.append(("themes", "Browse Omarchy theme efficiency (IPS screens use same power in any theme)"))
+
+        opts.append(("visuals", "Test if desktop animations or bar plugins cost battery"))
+        if on_battery:
+            opts.append(("phases", "Separate open-window rendering from background idle (~3.5 min)"))
+        opts.append(("back", "← Back"))
+
+        choice = choose_one("Choose an area to explore:", opts, plain=plain)
+        if choice in (None, "back"):
+            return
+        if choice == "bright_curve":
+            _run_display_flow(
+                [],
+                "Your screen will step through 5 brightness levels (~5 min hands-off) to find the efficiency sweet spot.",
+                plain,
+            )
+        elif choice == "kbd_sweep":
+            _run_display_flow(
+                ["--keyboard-only"],
+                "Your keyboard backlight will toggle off vs. max (~1.5 min hands-off) to measure its real draw.",
+                plain,
+            )
+        elif choice == "disp_inspect":
+            run_tool("audit-display.py", ["--inspect"])
+            pause(plain)
+        elif choice == "themes":
+            _run_themes_flow(plain, on_battery)
+        elif choice == "visuals":
+            _run_visuals_flow(plain, on_battery)
+        elif choice == "phases":
+            _clear_screen(plain)
+            _render_card(
+                "Window vs. Idle Check",
+                ["Briefly switches to an empty workspace and back (~3.5 min) to see if visible apps are driving your drain."],
+                plain=plain,
+            )
+            if confirm("Start check now?", plain=plain):
+                out_dir = Path.home() / ".local/state/battery-audit/wizard-phases"
+                run_tool("audit-phases.py", ["--out", str(out_dir), "--active-secs", "45", "--empty-secs", "45", "--restored-secs", "45", "--settle-secs", "25"])
+                pause(plain)
+
+
+def _flow_manage(doc: dict, plain: bool) -> bool:
+    """Undo applied fixes, inspect technical report, or print share card. Returns True if state changed."""
+    changed = False
+    while True:
         st = capture_tool_json("tune.py", ["status"])
         applied = (st or {}).get("applied") if isinstance(st, dict) else []
-        if not applied:
-            print("No applied recipes in ledger.")
-            return True
-        rid = choose_one("Select recipe to revert:", [*[(r["id"], r["id"]) for r in applied], ("back", "← Back")], plain=plain)
-        if rid not in (None, "back") and confirm(f"Revert '{rid}'?", plain=plain):
-            run_tool("tune.py", ["revert", rid])
-            return True
-        return False
-    if action == "revert_all":
-        if confirm("Revert ALL omarchy-watts recipes back to their recorded pre-change state?", plain=plain):
-            run_tool("tune.py", ["revert", "--all"])
-            return True
-        return False
-    return False
+        _clear_screen(plain)
+        body = (
+            [f"{len(applied)} fix(es) managed by omarchy-watts: " + ", ".join(r["id"] for r in applied)]
+            if applied
+            else ["No changes currently tracked in the rollback ledger."]
+        )
+        _render_card("Details, Undo & Share", body, plain=plain)
+
+        opts: list[tuple[str, str]] = [
+            ("share", "Print shareable hardware summary card"),
+            ("tech_report", "View full technical battery report"),
+        ]
+        if applied:
+            opts.append(("revert_one", "Undo one specific change"))
+            opts.append(("revert_all", f"Undo all {len(applied)} change(s)"))
+        opts.append(("back", "← Back"))
+
+        choice = choose_one("What would you like to do?", opts, plain=plain)
+        if choice in (None, "back"):
+            return changed
+        if choice == "share":
+            print("")
+            print(doctor_mod.format_share_card(doc.get("snapshot") or {}, doc.get("analysis") or {}, doc.get("themes")))
+            pause(plain)
+        elif choice == "tech_report":
+            print("")
+            print(doctor_mod.format_human(doc.get("analysis") or {}, in_wizard=True))
+            pause(plain)
+        elif choice == "revert_one":
+            rid = choose_one(
+                "Choose change to undo:",
+                [*[(r["id"], human_recipe_label(r["id"])) for r in applied], ("back", "← Back")],
+                plain=plain,
+            )
+            if rid not in (None, "back") and confirm(f"Undo '{human_recipe_label(rid)}'?", plain=plain):
+                run_tool("tune.py", ["revert", rid])
+                changed = True
+                pause(plain)
+        elif choice == "revert_all":
+            if confirm("Undo all changes made by omarchy-watts?", plain=plain):
+                run_tool("tune.py", ["revert", "--all"])
+                changed = True
+                pause(plain)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Interactive Omarchy battery optimization wizard.")
+    parser = argparse.ArgumentParser(description="Guided Omarchy battery optimization walkthrough.")
     parser.add_argument("--plain", action="store_true", help="Force plain terminal prompts even if gum is installed")
     args = parser.parse_args()
 
-    print("Watts for Omarchy — Composable Battery Optimization Wizard")
-    print("=" * 64)
-
     try:
+        _clear_screen(args.plain)
+        _render_card(
+            "Battery Optimizer for Omarchy",
+            ["Checking your laptop's battery life, display, and power settings."],
+            plain=args.plain,
+        )
+        doc = _spin_run_json("Scanning your laptop (6s)...", "doctor.py", ["--seconds", "6"], plain=args.plain)
+        if not isinstance(doc, dict) or "analysis" not in doc:
+            print("Could not read system battery status.")
+            raise SystemExit(1)
+
         while True:
-            banner, on_battery = _power_banner()
-            print(f"\n{banner}")
-            choice = choose_one(
-                "Main Menu (arrows + Enter; Esc to quit):",
-                [
-                    ("doctor", "Quick Triage — 8-second health & efficiency scan"),
-                    ("tune", "Apply Safe Quick Wins — tailored fixes with auto-undo"),
-                    ("display", "Display Brightness & Keyboard Curve — find your screen's knee"),
-                    ("themes", "Omarchy Theme & OLED Auditor — rank themes & optional live A/B"),
-                    ("visuals", "Hyprland Visual Budget & Plugin Tax — keep free eye candy"),
-                    ("phases", "Workspace A/B Isolation — separate visible rendering from idle (~3.5 min)"),
-                    ("manage", "Durability Status, Share Card & Rollback"),
-                    ("quit", "Quit"),
-                ],
-                plain=args.plain,
-            )
-            if choice in (None, "quit"):
-                print("\nDone. Watch the Watts widget on a quiet desktop to observe your idle floor.")
+            status = summarize_human_status(doc)
+            st = capture_tool_json("tune.py", ["status"])
+            applied_count = len((st or {}).get("applied") or []) if isinstance(st, dict) else 0
+
+            _clear_screen(args.plain)
+            _render_card(status["headline"], status["body"], plain=args.plain, subtitle=status["subline"])
+
+            actions = build_home_actions(status, applied_count=applied_count)
+            choice = choose_one("What would you like to do?", actions, plain=args.plain)
+            if choice in (None, "done"):
+                print("\nAll set! Watch the Watts meter on a quiet desktop to see your true idle draw.")
                 return
 
-            if choice == "doctor":
-                if flow_doctor(args.plain) == "quit":
-                    print("\nDone. Watch the Watts widget on a quiet desktop to observe your idle floor.")
-                    return
-                continue
-
-            ran = False
-            if choice == "tune":
-                ran = flow_quick_wins(args.plain)
-            elif choice == "themes":
-                ran = flow_themes(args.plain, on_battery)
-            elif choice == "display":
-                ran = flow_display(args.plain, on_battery)
-            elif choice == "visuals":
-                ran = flow_visuals(args.plain, on_battery)
-            elif choice == "phases":
-                if not on_battery:
-                    print("\nPlease unplug AC power before running workspace A/B wattage isolation.")
+            if choice == "apply_all":
+                updated = _apply_recipes_flow(status["recipes"], doc, args.plain)
+                if updated is not None:
+                    doc = updated
+            elif choice == "pick_fixes":
+                opts = [(r, f"{human_recipe_label(r)}" + (f" — {PLAIN_RECIPES[r][1]}" if r in PLAIN_RECIPES else "")) for r in status["recipes"]]
+                picked = choose_many("Select fixes to apply (Space to toggle, Enter to confirm):", opts, plain=args.plain)
+                if picked:
+                    updated = _apply_recipes_flow(picked, doc, args.plain)
+                    if updated is not None:
+                        doc = updated
+            elif choice == "kbd_off_now":
+                kbd = status.get("kbd_on")
+                if kbd and _apply_keyboard_level(kbd["device"], 0):
+                    # Refresh snapshot immediately so the card updates cleanly
+                    refreshed = _spin_run_json("Turned off keyboard backlight — refreshing...", "doctor.py", ["--seconds", "2"], plain=args.plain)
+                    if isinstance(refreshed, dict) and "analysis" in refreshed:
+                        doc = refreshed
                 else:
-                    out_dir = Path.home() / ".local/state/battery-audit/wizard-phases"
-                    run_tool(
-                        "audit-phases.py",
-                        ["--out", str(out_dir), "--active-secs", "45", "--empty-secs", "45", "--restored-secs", "45", "--settle-secs", "25"],
-                    )
-                ran = True
+                    print("Could not turn off keyboard backlight.")
+                    pause(args.plain)
+            elif choice == "themes":
+                _run_themes_flow(args.plain, status["on_battery"])
+            elif choice == "deeper":
+                _flow_optimize_further(status, args.plain)
             elif choice == "manage":
-                ran = flow_status_rollback(args.plain)
-
-            if ran:
-                pause(args.plain)
+                if _flow_manage(doc, args.plain):
+                    refreshed = _spin_run_json("Refreshing status...", "doctor.py", ["--seconds", "2"], plain=args.plain)
+                    if isinstance(refreshed, dict) and "analysis" in refreshed:
+                        doc = refreshed
     except KeyboardInterrupt:
-        print("\nExiting wizard.")
+        print("\nExited cleanly.")
 
 
 if __name__ == "__main__":

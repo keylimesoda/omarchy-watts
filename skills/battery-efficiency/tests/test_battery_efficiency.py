@@ -575,11 +575,45 @@ class DoctorAndTuneTests(unittest.TestCase):
         self.assertIn("Suggested Next Steps", cli_txt)
 
         # Next actions directly expose selectable keyboard sweep, display curve, share card, menu & quit
+        doc["snapshot"] = {"display": {"keyboard_backlights": [{"device": "tpacpi::kbd_backlight", "brightness": "1"}]}}
         keys = [k for k, _ in wizard.build_doctor_next_actions(doc)]
         self.assertEqual(keys[0], "kbd_sweep")
         self.assertIn("display_sweep", keys)
         self.assertIn("share_card", keys)
         self.assertEqual(keys[-2:], ["menu", "quit"])
+
+        # Guided walkthrough home screen adapts to tuned vs untuned laptops
+        tuned_status = wizard.summarize_human_status(doc)
+        self.assertIn("Great shape", tuned_status["headline"])
+        tuned_keys = [k for k, _ in wizard.build_home_actions(tuned_status)]
+        self.assertEqual(tuned_keys[0], "kbd_off_now")
+        self.assertIn("deeper", tuned_keys)
+        self.assertEqual(tuned_keys[-1], "done")
+
+        untuned_doc = {
+            "analysis": {
+                "summary": {
+                    "laptop": "Laptop",
+                    "panel_type": "oled",
+                    "has_battery": True,
+                    "on_battery": True,
+                    "watts_median": 12.0,
+                    "full_wh": 50.0,
+                    "est_hours": 4.2,
+                    "quick_win_recipes": ["wifi-powersave", "idle-dim-service"],
+                },
+                "findings": [
+                    {"id": "wifi-powersave", "severity": "QUICK_WIN", "recipe": "wifi-powersave"},
+                    {"id": "idle-dim-service", "severity": "QUICK_WIN", "recipe": "idle-dim-service"},
+                ],
+            },
+            "snapshot": {"display": {"keyboard_backlights": []}},
+        }
+        untuned_status = wizard.summarize_human_status(untuned_doc)
+        self.assertIn("Draining faster", untuned_status["headline"])
+        untuned_keys = [k for k, _ in wizard.build_home_actions(untuned_status)]
+        self.assertEqual(untuned_keys[0], "apply_all")
+        self.assertEqual(untuned_keys[1], "pick_fixes")
 
         # Display post-sweep actions let the user apply the measured knee & turn off keyboard LED
         disp_report = {
