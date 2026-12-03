@@ -68,7 +68,7 @@ BarWidget {
         const refW = (windowStats && windowStats.count >= 15)
             ? windowStats.min
             : (watts >= 0 ? watts : null)
-        const refLabel = (windowStats && windowStats.count >= 15) ? "Your 2-min floor" : "Current draw"
+        const refLabel = (windowStats && windowStats.count >= 15) ? "2-min low" : "Current draw"
 
         if (refW === null || !isFinite(refW)) {
             return {
@@ -78,28 +78,34 @@ BarWidget {
                 goalRange: goalRange,
                 refLabel: "Current draw",
                 refValue: "Plugged in",
-                verdict: "Unplug battery to score",
+                verdictLabel: "Status",
+                verdictValue: "On AC",
                 inZone: false
             }
         }
 
         let score = 0
-        let verdict = ""
+        let verdictLabel = ""
+        let verdictValue = ""
         let inZone = false
         if (refW <= low) {
             score = 100
             inZone = true
-            verdict = "Hardware floor reached!"
+            verdictLabel = "Hardware floor"
+            verdictValue = "Reached"
         } else if (refW <= high) {
             score = Math.min(99, Math.max(85, Math.round(85 + 14 * (high - refW) / Math.max(0.1, high - low))))
             inZone = true
-            verdict = "In target zone · " + I18n.formatNumber(refW - low, 1) + " W from floor"
+            verdictLabel = "Above floor"
+            verdictValue = "+" + I18n.formatNumber(refW - low, 1) + " W"
         } else if (refW <= high + 2.5) {
             score = Math.min(84, Math.max(55, Math.round(84 - 29 * (refW - high) / 2.5)))
-            verdict = I18n.formatNumber(refW - high, 1) + " W above target zone"
+            verdictLabel = "Above target"
+            verdictValue = "+" + I18n.formatNumber(refW - high, 1) + " W"
         } else {
             score = Math.max(10, Math.round(54 - (refW - (high + 2.5)) * 6))
-            verdict = I18n.formatNumber(refW - high, 1) + " W above target zone"
+            verdictLabel = "Above target"
+            verdictValue = "+" + I18n.formatNumber(refW - high, 1) + " W"
         }
         return {
             score: score,
@@ -108,7 +114,8 @@ BarWidget {
             goalRange: goalRange,
             refLabel: refLabel,
             refValue: I18n.formatNumber(refW, 1) + " W",
-            verdict: verdict,
+            verdictLabel: verdictLabel,
+            verdictValue: verdictValue,
             inZone: inZone
         }
     }
@@ -457,9 +464,9 @@ BarWidget {
                             textFormat: Text.PlainText
                             text: "Target idle"
                             color: root.popupInk
+                            opacity: 0.78
                             font.family: Style.font.family
                             font.pixelSize: Style.font.caption
-                            font.bold: true
                         }
 
                         Text {
@@ -468,9 +475,9 @@ BarWidget {
                             textFormat: Text.PlainText
                             text: root.liveScore.goalRange
                             color: root.popupInk
+                            opacity: 0.78
                             font.family: Style.font.family
                             font.pixelSize: Style.font.caption
-                            font.bold: true
                         }
                     }
 
@@ -495,22 +502,37 @@ BarWidget {
                             textFormat: Text.PlainText
                             text: root.liveScore.refValue
                             color: root.popupInk
+                            opacity: 0.78
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                        }
+                    }
+
+                    Item {
+                        width: parent.width
+                        height: Math.max(verdictLeft.implicitHeight, verdictRight.implicitHeight)
+
+                        Text {
+                            id: verdictLeft
+                            anchors.left: parent.left
+                            textFormat: Text.PlainText
+                            text: root.liveScore.verdictLabel
+                            color: root.popupInk
                             font.family: Style.font.family
                             font.pixelSize: Style.font.caption
                             font.bold: true
                         }
-                    }
 
-                    Text {
-                        width: parent.width
-                        topPadding: Style.space(3)
-                        wrapMode: Text.WordWrap
-                        textFormat: Text.PlainText
-                        text: root.liveScore.verdict
-                        color: root.popupInk
-                        opacity: 0.72
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.caption
+                        Text {
+                            id: verdictRight
+                            anchors.right: parent.right
+                            textFormat: Text.PlainText
+                            text: root.liveScore.verdictValue
+                            color: root.popupInk
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                        }
                     }
                 }
             }
