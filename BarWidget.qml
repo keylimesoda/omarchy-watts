@@ -68,7 +68,7 @@ BarWidget {
         const refW = (windowStats && windowStats.count >= 15)
             ? windowStats.min
             : (watts >= 0 ? watts : null)
-        const refLabel = (windowStats && windowStats.count >= 15) ? "2-min floor" : "live"
+        const refLabel = (windowStats && windowStats.count >= 15) ? "Your 2-min floor" : "Current draw"
 
         if (refW === null || !isFinite(refW)) {
             return {
@@ -76,36 +76,40 @@ BarWidget {
                 pct: 0,
                 label: label,
                 goalRange: goalRange,
-                summary: "Goal " + goalRange + " · unplug to score",
+                refLabel: "Current draw",
+                refValue: "Plugged in",
+                verdict: "Unplug battery to score",
                 inZone: false
             }
         }
 
         let score = 0
-        let status = ""
+        let verdict = ""
         let inZone = false
         if (refW <= low) {
             score = 100
             inZone = true
-            status = "floor reached"
+            verdict = "Hardware floor reached!"
         } else if (refW <= high) {
             score = Math.min(99, Math.max(85, Math.round(85 + 14 * (high - refW) / Math.max(0.1, high - low))))
             inZone = true
-            status = "in target zone"
+            verdict = "In target zone · " + I18n.formatNumber(refW - low, 1) + " W from floor"
         } else if (refW <= high + 2.5) {
             score = Math.min(84, Math.max(55, Math.round(84 - 29 * (refW - high) / 2.5)))
-            status = "+" + I18n.formatNumber(refW - high, 1) + " W above goal"
+            verdict = I18n.formatNumber(refW - high, 1) + " W above target zone"
         } else {
             score = Math.max(10, Math.round(54 - (refW - (high + 2.5)) * 6))
-            status = "+" + I18n.formatNumber(refW - high, 1) + " W above goal"
+            verdict = I18n.formatNumber(refW - high, 1) + " W above target zone"
         }
         return {
             score: score,
             pct: score / 100.0,
             label: label,
             goalRange: goalRange,
-            inZone: inZone,
-            summary: "Goal " + goalRange + " · " + refLabel + " " + I18n.formatNumber(refW, 1) + " W (" + status + ")"
+            refLabel: refLabel,
+            refValue: I18n.formatNumber(refW, 1) + " W",
+            verdict: verdict,
+            inZone: inZone
         }
     }
 
@@ -402,45 +406,114 @@ BarWidget {
                 Column {
                     visible: root.showTargetInfo
                     width: parent.width
-                    spacing: Style.space(2)
-                    topPadding: Style.space(2)
-
-                    Text {
-                        width: parent.width
-                        wrapMode: Text.WordWrap
-                        textFormat: Text.PlainText
-                        text: root.liveScore.label
-                        color: root.popupInk
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.caption
-                        font.bold: true
-                    }
-
-                    Text {
-                        width: parent.width
-                        wrapMode: Text.WordWrap
-                        textFormat: Text.PlainText
-                        text: root.liveScore.summary
-                        color: root.popupInk
-                        opacity: 0.78
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.caption
-                    }
+                    spacing: Style.space(5)
+                    topPadding: Style.space(6)
+                    bottomPadding: Style.space(4)
 
                     Repeater {
                         model: root.wattsService && root.wattsService.hardwareBreakdown ? root.wattsService.hardwareBreakdown : []
-                        delegate: Text {
+                        delegate: Item {
                             required property var modelData
                             width: column.width
-                            wrapMode: Text.WordWrap
+                            height: Math.max(compLeft.implicitHeight, compRight.implicitHeight)
+
+                            Text {
+                                id: compLeft
+                                anchors.left: parent.left
+                                textFormat: Text.PlainText
+                                text: modelData.detail
+                                color: root.popupInk
+                                opacity: 0.78
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.caption
+                            }
+
+                            Text {
+                                id: compRight
+                                anchors.right: parent.right
+                                textFormat: Text.PlainText
+                                text: modelData.kind === "baseline"
+                                    ? "baseline"
+                                    : (modelData.kind === "add" ? "+" : "")
+                                      + I18n.formatNumber(modelData.low_w, 1) + "–" + I18n.formatNumber(modelData.high_w, 1) + " W"
+                                color: root.popupInk
+                                opacity: modelData.kind === "baseline" ? 0.55 : 0.78
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.caption
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: parent.width
+                        height: 1
+                        color: Qt.rgba(root.popupInk.r, root.popupInk.g, root.popupInk.b, 0.16)
+                    }
+
+                    Item {
+                        width: parent.width
+                        height: Math.max(goalLeft.implicitHeight, goalRight.implicitHeight)
+
+                        Text {
+                            id: goalLeft
+                            anchors.left: parent.left
                             textFormat: Text.PlainText
-                            text: "• " + modelData.component + ": " + modelData.detail
-                                  + " (" + I18n.formatNumber(modelData.low_w, 1) + "–" + I18n.formatNumber(modelData.high_w, 1) + " W)"
+                            text: "Target idle"
                             color: root.popupInk
-                            opacity: 0.68
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                        }
+
+                        Text {
+                            id: goalRight
+                            anchors.right: parent.right
+                            textFormat: Text.PlainText
+                            text: root.liveScore.goalRange
+                            color: root.popupInk
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                        }
+                    }
+
+                    Item {
+                        width: parent.width
+                        height: Math.max(floorLeft.implicitHeight, floorRight.implicitHeight)
+
+                        Text {
+                            id: floorLeft
+                            anchors.left: parent.left
+                            textFormat: Text.PlainText
+                            text: root.liveScore.refLabel
+                            color: root.popupInk
+                            opacity: 0.78
                             font.family: Style.font.family
                             font.pixelSize: Style.font.caption
                         }
+
+                        Text {
+                            id: floorRight
+                            anchors.right: parent.right
+                            textFormat: Text.PlainText
+                            text: root.liveScore.refValue
+                            color: root.popupInk
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        topPadding: Style.space(3)
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: root.liveScore.verdict
+                        color: root.popupInk
+                        opacity: 0.72
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
                     }
                 }
             }

@@ -269,6 +269,7 @@ def estimate_component_target(snap: dict) -> dict:
             "detail": cpu_entry["label"],
             "low_w": low_w,
             "high_w": high_w,
+            "kind": "base",
         }
     ]
     notes: list[str] = []
@@ -278,7 +279,7 @@ def estimate_component_target(snap: dict) -> dict:
     if hybrid_gpu:
         low_w += 0.8
         high_w += 1.5
-        breakdown.append({"component": "GPU", "detail": "Hybrid / dGPU platform", "low_w": 0.8, "high_w": 1.5})
+        breakdown.append({"component": "GPU", "detail": "Hybrid / dGPU platform", "low_w": 0.8, "high_w": 1.5, "kind": "add"})
         notes.append("Assumes dedicated GPU stays asleep (D3cold) on battery")
 
     # 2. Internal display size, resolution, refresh rate, and panel type
@@ -292,36 +293,52 @@ def estimate_component_target(snap: dict) -> dict:
     if inches is not None:
         for max_in, add_l, add_h, tier_lbl in DISPLAY_SIZE_TIERS:
             if inches <= max_in:
+                panel_suffix = f" {panel_type.upper()}" if panel_type in ("ips", "oled") else ""
+                hz_suffix = f" · {int(round(refresh_hz))} Hz" if (refresh_hz is not None and refresh_hz < 75.0) else ""
                 if add_l > 0 or add_h > 0:
                     low_w += add_l
                     high_w += add_h
-                    breakdown.append({"component": "Display size", "detail": f'{round(inches)}" ({tier_lbl})', "low_w": add_l, "high_w": add_h})
+                    breakdown.append({
+                        "component": "Display",
+                        "detail": f'{int(round(inches))}"{panel_suffix}{hz_suffix}',
+                        "low_w": add_l,
+                        "high_w": add_h,
+                        "kind": "add",
+                    })
+                else:
+                    breakdown.append({
+                        "component": "Display",
+                        "detail": f'{int(round(inches))}"{panel_suffix}{hz_suffix}',
+                        "low_w": 0.0,
+                        "high_w": 0.0,
+                        "kind": "baseline",
+                    })
                 break
 
     if refresh_hz is not None:
         if refresh_hz >= 110.0:
             low_w += 0.3
             high_w += 0.6
-            breakdown.append({"component": "Refresh", "detail": f"{int(round(refresh_hz))} Hz", "low_w": 0.3, "high_w": 0.6})
+            breakdown.append({"component": "Refresh", "detail": f"{int(round(refresh_hz))} Hz refresh", "low_w": 0.3, "high_w": 0.6, "kind": "add"})
         elif refresh_hz >= 75.0:
             low_w += 0.1
             high_w += 0.3
-            breakdown.append({"component": "Refresh", "detail": f"{int(round(refresh_hz))} Hz", "low_w": 0.1, "high_w": 0.3})
+            breakdown.append({"component": "Refresh", "detail": f"{int(round(refresh_hz))} Hz refresh", "low_w": 0.1, "high_w": 0.3, "kind": "add"})
 
     if pixels is not None and (pixels[0] * pixels[1]) >= 7_500_000:
         # 4K / UHD+ class display
         low_w += 0.3
         high_w += 0.5
-        breakdown.append({"component": "Resolution", "detail": f"{pixels[0]}×{pixels[1]}", "low_w": 0.3, "high_w": 0.5})
+        breakdown.append({"component": "Resolution", "detail": f"{pixels[0]}×{pixels[1]} panel", "low_w": 0.3, "high_w": 0.5, "kind": "add"})
 
     if external_count > 0:
         add_l = round(0.8 * external_count, 1)
         add_h = round(1.5 * external_count, 1)
         low_w += add_l
         high_w += add_h
-        noun = "external display" if external_count == 1 else f"{external_count} external displays"
-        breakdown.append({"component": "External", "detail": noun, "low_w": add_l, "high_w": add_h})
-        notes.append(f"Includes +{add_l:.1f}–{add_h:.1f} W for active {noun}")
+        noun = "External display" if external_count == 1 else f"{external_count} external displays"
+        breakdown.append({"component": "External", "detail": noun, "low_w": add_l, "high_w": add_h, "kind": "add"})
+        notes.append(f"Includes +{add_l:.1f}–{add_h:.1f} W for active {noun.lower()}")
 
     if panel_type == "oled":
         notes.append("Dark themes help OLED hit the lower end of this range")
