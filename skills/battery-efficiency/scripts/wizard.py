@@ -103,35 +103,31 @@ def _render_card(title: str, body_lines: list[str], *, plain: bool = False, subt
     print("")
 
 
-def _spin_run_json(title: str, script_name: str, args: list[str], *, plain: bool = False) -> dict | list | None:
-    """Run a script with a live gum spinner while capturing its JSON output via a temp file."""
-    with tempfile.TemporaryDirectory(prefix="omarchy-watts-spin-") as tmp:
-        out_file = Path(tmp) / "out.json"
-        cmd = [sys.executable, str(SCRIPTS_DIR / script_name), *args, "--json"]
-        if _has_gum(plain):
-            wrapper = (
-                "import pathlib, subprocess, sys; "
-                "p = subprocess.run(sys.argv[2:], capture_output=True, text=True); "
-                "pathlib.Path(sys.argv[1]).write_text(p.stdout); "
-                "raise SystemExit(p.returncode)"
-            )
-            res = subprocess.run(
-                ["gum", "spin", "--spinner", "dot", "--title", title, "--", sys.executable, "-c", wrapper, str(out_file), *cmd],
-                check=False,
-            )
-            if res.returncode != 0 or not out_file.is_file():
-                return None
-            raw = out_file.read_text()
-        else:
-            print(title, flush=True)
-            res = subprocess.run(cmd, text=True, capture_output=True)
-            if res.returncode != 0:
-                return None
-            raw = res.stdout
-        try:
-            return json.loads(raw) if raw.strip() else None
-        except json.JSONDecodeError:
-            return None
+def _quiet_run_json(title: str, script_name: str, args: list[str], *, plain: bool = False) -> dict | list | None:
+    """Run a measurement script quietly without animating a spinner or blinking cursor.
+
+    Avoids waking the terminal, compositor, and GPU while sampling battery watts.
+    """
+    cmd = [sys.executable, str(SCRIPTS_DIR / script_name), *args, "--json"]
+    is_tty = sys.stdout.isatty()
+    if title:
+        print(title, flush=True)
+    if is_tty:
+        # Hide cursor while sampling so cursor blink doesn't trigger compositor redraws.
+        sys.stdout.write("\x1b[?25l")
+        sys.stdout.flush()
+    try:
+        res = subprocess.run(cmd, text=True, capture_output=True)
+    finally:
+        if is_tty:
+            sys.stdout.write("\x1b[?25h")
+            sys.stdout.flush()
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
 
 
 def choose_one(prompt: str, options: list[tuple[str, str]], *, plain: bool = False) -> str | None:
@@ -421,6 +417,9 @@ def build_home_actions(status: dict, applied_count: int = 0) -> list[tuple[str, 
     if status.get("has_bg_findings") and not any(k == "bg_apps" for k, _ in actions):
         actions.append(("bg_apps", "Inspect busy background apps & services"))
 
+    if not recipes and status.get("on_battery"):
+        actions.append(("quiet_idle", "Measure true quiet idle (~30s hands-off)"))
+
     if status.get("panel_type") == "oled" and "omarchy-theme" in status.get("open_ids", set()):
         actions.append(("themes", "Try a darker theme for your OLED screen"))
 
@@ -593,8 +592,13 @@ def _apply_recipes_flow(recipes: list[str], before_doc: dict, plain: bool) -> di
         pause(plain)
         return None
 
-    # Re-scan quickly so the user sees immediate confirmation (and Before -> After if on battery)
-    after_doc = _spin_run_json("Verifying your new settings (5s)...", "doctor.py", ["--seconds", "5"], plain=plain)
+    # Re-scan quietly so the user sees immediate confirmation (and Before -> After if on battery)
+    after_doc = _quiet_run_json(
+        "Verifying your new settings quietly (5s — hands off)...",
+        "doctor.py",
+        ["--seconds", "5"],
+        plain=plain,
+    )
     if isinstance(after_doc, dict) and "analysis" in after_doc:
         b_sum = (before_doc.get("analysis") or {}).get("summary") or {}
         a_sum = (after_doc.get("analysis") or {}).get("summary") or {}
@@ -931,7 +935,7 @@ def _flow_background_apps(doc: dict, plain: bool) -> dict | None:
         if choice in (None, "back"):
             return current_doc if updated else None
         if choice == "rescan":
-            refreshed = _spin_run_json("Checking background activity (5s)...", "doctor.py", ["--seconds", "5"], plain=plain)
+            refreshed = _quiet_run_json("Checking background activity quietly (5s — hands off)...", "doctor.py", ["--seconds", "5"], plain=plain)
             if isinstance(refreshed, dict) and "analysis" in refreshed:
                 current_doc = refreshed
                 updated = True
@@ -948,13 +952,34 @@ def _flow_background_apps(doc: dict, plain: bool) -> dict | None:
                 if res.returncode == 0:
                     print(f"✓ Stopped & disabled {svc_info['name']}.")
                     print(f"  Re-enable anytime: systemctl --user enable --now {unit}")
-                    refreshed = _spin_run_json("Refreshing status (4s)...", "doctor.py", ["--seconds", "4"], plain=plain)
+                    refreshed = _quiet_run_json("Refreshing quietly (4s — hands off)...", "doctor.py", ["--seconds", "4"], plain=plain)
                     if isinstance(refreshed, dict) and "analysis" in refreshed:
                         current_doc = refreshed
                         updated = True
                 else:
                     print(f"Could not disable {unit}: {(res.stderr or res.stdout).strip()}")
                     pause(plain)
+
+
+def _flow_quiet_idle(plain: bool) -> dict | None:
+    """Run a 30-second hands-off settled idle measurement with zero animations or cursor blink."""
+    _clear_screen(plain)
+    _render_card(
+        "True Quiet Idle Check (~30s)",
+        [
+            "Hands off your keyboard & mouse — no animations or blinking cursor.",
+            "Settling for 15 seconds so launch spikes fade, then measuring for 15 seconds...",
+            "",
+            "This screen will update automatically when done.",
+        ],
+        plain=plain,
+    )
+    res = _quiet_run_json("", "doctor.py", ["--settle", "15", "--seconds", "15"], plain=plain)
+    if isinstance(res, dict) and "analysis" in res:
+        return res
+    print("Could not complete quiet idle measurement.")
+    pause(plain)
+    return None
 
 
 def _flow_optimize_further(doc: dict, status: dict, plain: bool) -> dict | None:
@@ -968,6 +993,8 @@ def _flow_optimize_further(doc: dict, status: dict, plain: bool) -> dict | None:
             plain=plain,
         )
         opts: list[tuple[str, str]] = []
+        if on_battery:
+            opts.append(("quiet_idle", "Measure true quiet idle (~30s hands-off)"))
         opts.append(("bg_apps", "Check busy background apps & services (instant)"))
         if on_battery:
             opts.append(("bright_curve", "Find your screen's sweet-spot brightness (~5 min hands-off)"))
@@ -989,7 +1016,11 @@ def _flow_optimize_further(doc: dict, status: dict, plain: bool) -> dict | None:
         choice = choose_one("Choose an area to explore:", opts, plain=plain)
         if choice in (None, "back"):
             return updated_doc
-        if choice == "bg_apps":
+        if choice == "quiet_idle":
+            res_doc = _flow_quiet_idle(plain)
+            if res_doc is not None:
+                return res_doc
+        elif choice == "bg_apps":
             res_doc = _flow_background_apps(updated_doc or doc, plain)
             if res_doc is not None:
                 updated_doc = res_doc
@@ -1111,10 +1142,13 @@ def main() -> None:
         _clear_screen(args.plain)
         _render_card(
             "Battery Optimizer for Omarchy",
-            ["Checking your laptop's battery life, display, and power settings."],
+            [
+                "Measuring your laptop's battery life, display, and power settings (~6s).",
+                "Hands off keyboard & mouse — no spinner or blinking cursor so your reading stays accurate.",
+            ],
             plain=args.plain,
         )
-        doc = _spin_run_json("Scanning your laptop (6s)...", "doctor.py", ["--seconds", "6"], plain=args.plain)
+        doc = _quiet_run_json("", "doctor.py", ["--seconds", "6"], plain=args.plain)
         if not isinstance(doc, dict) or "analysis" not in doc:
             print("Could not read system battery status.")
             raise SystemExit(1)
@@ -1147,13 +1181,17 @@ def main() -> None:
             elif choice == "kbd_off_now":
                 kbd = status.get("kbd_on")
                 if kbd and _apply_keyboard_level(kbd["device"], 0):
-                    # Refresh snapshot immediately so the card updates cleanly
-                    refreshed = _spin_run_json("Turned off keyboard backlight — refreshing...", "doctor.py", ["--seconds", "2"], plain=args.plain)
+                    # Refresh snapshot quietly so the card updates cleanly
+                    refreshed = _quiet_run_json("Turned off keyboard backlight — refreshing quietly...", "doctor.py", ["--seconds", "3"], plain=args.plain)
                     if isinstance(refreshed, dict) and "analysis" in refreshed:
                         doc = refreshed
                 else:
                     print("Could not turn off keyboard backlight.")
                     pause(args.plain)
+            elif choice == "quiet_idle":
+                updated = _flow_quiet_idle(args.plain)
+                if updated is not None:
+                    doc = updated
             elif choice == "bg_apps":
                 updated = _flow_background_apps(doc, args.plain)
                 if updated is not None:
@@ -1166,7 +1204,7 @@ def main() -> None:
                     doc = updated
             elif choice == "manage":
                 if _flow_manage(doc, args.plain):
-                    refreshed = _spin_run_json("Refreshing status...", "doctor.py", ["--seconds", "2"], plain=args.plain)
+                    refreshed = _quiet_run_json("Refreshing quietly...", "doctor.py", ["--seconds", "3"], plain=args.plain)
                     if isinstance(refreshed, dict) and "analysis" in refreshed:
                         doc = refreshed
     except KeyboardInterrupt:

@@ -587,6 +587,7 @@ class DoctorAndTuneTests(unittest.TestCase):
         self.assertIn("Great shape", tuned_status["headline"])
         tuned_keys = [k for k, _ in wizard.build_home_actions(tuned_status)]
         self.assertEqual(tuned_keys[0], "kbd_off_now")
+        self.assertIn("quiet_idle", tuned_keys)
         self.assertIn("deeper", tuned_keys)
         self.assertEqual(tuned_keys[-1], "done")
 

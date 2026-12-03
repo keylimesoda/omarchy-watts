@@ -215,10 +215,14 @@ def omarchy_summary() -> dict:
     return out
 
 
-def collect_snapshot(seconds: int = 60) -> dict:
+def collect_snapshot(seconds: int = 60, settle_secs: int = 0) -> dict:
     """Run a zero-root hardware, battery, policy, display, and Omarchy snapshot."""
     bats = discover_system_batteries()
     hz = os.sysconf("SC_CLK_TCK")
+
+    settle = max(0, int(settle_secs))
+    if settle > 0:
+        time.sleep(settle)
 
     snap_a = proc_cpu_snap()
     t0 = time.monotonic()
@@ -264,6 +268,7 @@ def collect_snapshot(seconds: int = 60) -> dict:
         "batteries": bat_meta,
         "sampling": {
             "seconds": round(dt, 2),
+            "settle_seconds": settle,
             "states": sorted(set(states)),
             "watts_samples": watt_samples,
             "watts_median": watts_median,
@@ -296,10 +301,11 @@ def collect_snapshot(seconds: int = 60) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Zero-root laptop battery efficiency snapshot.")
     parser.add_argument("--seconds", type=int, default=60, help="Sampling window in seconds (default: 60)")
+    parser.add_argument("--settle", type=int, default=0, help="Quietly settle N seconds before sampling (default: 0)")
     parser.add_argument("--json", action="store_true", help="Output raw JSON only")
     args = parser.parse_args()
 
-    report = collect_snapshot(args.seconds)
+    report = collect_snapshot(args.seconds, settle_secs=args.settle)
     print(json.dumps(report, indent=2))
 
 

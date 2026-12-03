@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 from battery import hours_at_watts, total_full_wh
+from platform_inventory import temporary_measurement_guard
 from snapshot import collect_snapshot
 
 
@@ -930,15 +931,29 @@ def format_human(analysis: dict, *, in_wizard: bool = False) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fast zero-root Omarchy battery efficiency doctor.")
     parser.add_argument("--seconds", type=int, default=8, help="Live battery sampling seconds (default: 8)")
+    parser.add_argument("--settle", type=int, default=0, help="Quietly settle N seconds before sampling watts (default: 0)")
     parser.add_argument("--from-snapshot", type=Path, default=None, help="Analyze an existing snapshot JSON file")
     parser.add_argument("--share", action="store_true", help="Print a redacted Markdown hardware card for sharing")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     args = parser.parse_args()
 
     try:
+        settle = max(0, args.settle)
+        secs = max(1, args.seconds)
         if not args.json and not args.share and not args.from_snapshot:
-            print(f"Scanning hardware, policies, and battery ({max(1, args.seconds)}s)...", file=sys.stderr, flush=True)
-        snap = json.loads(args.from_snapshot.read_text()) if args.from_snapshot else collect_snapshot(max(1, args.seconds))
+            if settle > 0:
+                print(
+                    f"Hands off — settling quietly ({settle}s), then measuring battery ({secs}s)...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(f"Measuring quietly ({secs}s — hands off for best accuracy)...", file=sys.stderr, flush=True)
+        if args.from_snapshot:
+            snap = json.loads(args.from_snapshot.read_text())
+        else:
+            with temporary_measurement_guard(active=settle > 0):
+                snap = collect_snapshot(secs, settle_secs=settle)
         theme_mod = _load_audit_themes()
         discovered_themes = theme_mod.discover_themes()
         panel_cls = (snap.get("display") or {}).get("panel_classification") or {"panel_type": "unknown", "confidence": "low"}
