@@ -10,15 +10,170 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import signal
 import statistics
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 from battery import battery_metadata, battery_watts_sample, discover_system_batteries, hours_gained, total_full_wh
 from platform_inventory import hyprland_set_option, hyprland_visual_options
+
+
+MOTION_EFFECTS = {"animations", "blur", "shadow", "dim_inactive"}
+
+
+def _hypr_dispatch(lua_expr: str, legacy_args: list[str]) -> bool:
+    if not shutil.which("hyprctl"):
+        return False
+    res = subprocess.run(["hyprctl", "eval", lua_expr], capture_output=True, text=True)
+    out = (res.stdout or "") + (res.stderr or "")
+    if res.returncode == 0 and "error" not in out.lower():
+        return True
+    res2 = subprocess.run(["hyprctl", "dispatch", *legacy_args], capture_output=True, text=True)
+    return res2.returncode == 0
+
+
+def _active_workspace() -> int | None:
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        out = subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        return int(json.loads(out)["id"])
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _all_workspace_ids() -> list[int]:
+    if not shutil.which("hyprctl"):
+        return []
+    try:
+        out = subprocess.check_output(["hyprctl", "workspaces", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        return [int(w["id"]) for w in json.loads(out) if "id" in w]
+    except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
+        return []
+
+
+def _clients_on_workspace(ws_id: int) -> int:
+    if not shutil.which("hyprctl"):
+        return 0
+    try:
+        out = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        return sum(1 for c in json.loads(out) if (c.get("workspace") or {}).get("id") == ws_id)
+    except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
+        return 0
+
+
+def _switch_workspace(ws_id: int) -> bool:
+    return _hypr_dispatch(f'hl.dispatch(hl.dsp.focus({{workspace="{ws_id}"}}))', ["workspace", str(ws_id)])
+
+
+def detect_stimulus_terminal() -> list[str] | None:
+    """Return a command prefix to launch a zero-CPU static terminal window for compositor testing."""
+    candidates = (
+        ("foot", ["foot", "--title", "omarchy-watts-stimulus", "--", "sh", "-c", "sleep 600"]),
+        ("alacritty", ["alacritty", "--title", "omarchy-watts-stimulus", "-e", "sh", "-c", "sleep 600"]),
+        ("kitty", ["kitty", "--title", "omarchy-watts-stimulus", "sh", "-c", "sleep 600"]),
+        ("ghostty", ["ghostty", "--title=omarchy-watts-stimulus", "-e", "sh", "-c", "sleep 600"]),
+    )
+    for binary, cmd in candidates:
+        if shutil.which(binary):
+            return cmd
+    return None
+
+
+class CompositorMotionStimulus:
+    """Deterministic Hyprland window-motion stimulus on a temporary workspace.
+
+    Spawns two idle (0% CPU) terminal windows on a fresh workspace and drives a
+    steady swap/focus/resize cadence so animations, blur, shadow, and dim_inactive
+    actually run their shaders identically across baseline and candidate phases.
+    Always closes the test windows and restores the original workspace on exit.
+    """
+
+    def __init__(self, cadence_secs: float = 1.2) -> None:
+        self.cadence_secs = cadence_secs
+        self.original_ws: int | None = None
+        self.test_ws: int | None = None
+        self.procs: list[subprocess.Popen] = []
+        self.stop_event = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.active = False
+        self.description = "static"
+
+    def _motion_loop(self) -> None:
+        steps = (
+            ('hl.dispatch(hl.dsp.window.swap({direction="r"}))', ["swapwindow", "r"]),
+            ("hl.dispatch(hl.dsp.window.cycle_next())", ["cyclenext"]),
+            ("hl.dispatch(hl.dsp.window.resize({x=80, y=0, relative=true}))", ["resizeactive", "80", "0"]),
+            ("hl.dispatch(hl.dsp.window.resize({x=-80, y=0, relative=true}))", ["resizeactive", "-80", "0"]),
+        )
+        idx = 0
+        while not self.stop_event.is_set():
+            lua_expr, legacy = steps[idx % len(steps)]
+            _hypr_dispatch(lua_expr, legacy)
+            idx += 1
+            self.stop_event.wait(self.cadence_secs)
+
+    def __enter__(self) -> "CompositorMotionStimulus":
+        term_cmd = detect_stimulus_terminal()
+        orig = _active_workspace()
+        if not term_cmd or orig is None:
+            return self
+        self.original_ws = orig
+        existing = _all_workspace_ids()
+        self.test_ws = max([10, orig, *existing]) + 1
+        if not _switch_workspace(self.test_ws):
+            self.test_ws = None
+            return self
+        try:
+            for _ in range(2):
+                self.procs.append(
+                    subprocess.Popen(term_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                )
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and _clients_on_workspace(self.test_ws) < 2:
+                time.sleep(0.15)
+            self.active = _clients_on_workspace(self.test_ws) >= 1
+            if self.active:
+                self.description = f"window-motion (2 static {term_cmd[0]} windows, {self.cadence_secs:.1f}s swap/focus/resize cadence)"
+                self.thread = threading.Thread(target=self._motion_loop, daemon=True)
+                self.thread.start()
+        except OSError:
+            self._cleanup()
+        return self
+
+    def _cleanup(self) -> None:
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=3.0)
+            self.thread = None
+        for p in self.procs:
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+        for p in self.procs:
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        p.kill()
+                        p.wait(timeout=2.0)
+                    except OSError:
+                        pass
+        self.procs.clear()
+        if self.original_ws is not None and _active_workspace() != self.original_ws:
+            _switch_workspace(self.original_ws)
+        self.active = False
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self._cleanup()
 
 
 EFFECT_CATALOG = {
@@ -128,7 +283,8 @@ def measure_effects(
     effect_names: list[str],
     settle_secs: int = 25,
     sample_secs: int = 45,
-) -> list[dict]:
+    use_stimulus: bool = True,
+) -> tuple[list[dict], str]:
     if not shutil.which("hyprctl"):
         raise RuntimeError("hyprctl is required to test Hyprland visual effects.")
     bats = discover_system_batteries()
@@ -148,58 +304,84 @@ def measure_effects(
     ]
     if not active_effects:
         print("None of the requested Hyprland effects are currently active/testable.", flush=True)
-        return []
+        return [], "static"
+
+    motion_effects = [(n, s) for n, s in active_effects if n in MOTION_EFFECTS]
+    static_effects = [(n, s) for n, s in active_effects if n not in MOTION_EFFECTS]
 
     total_secs = len(active_effects) * 3 * (settle_secs + sample_secs)
+    stimulus_note = (
+        "Automated window-motion stimulus on a temp workspace for animations/blur/shadow/dimming (restores automatically)."
+        if (use_stimulus and motion_effects)
+        else "Static mode (--no-stimulus): animations/blur may read ~0 W without window motion."
+    )
     print(
         f"Hyprland Visual Budget A/B Test ({', '.join(n for n, _ in active_effects)})\n"
         f"  Plan: {len(active_effects)} effect(s) x A/B/A (~{total_secs // 60}m {total_secs % 60}s total)\n"
-        f"  Tip: Keep consistent light scrolling/motion if testing blur/animations; static idle hides GPU cost.\n"
-        f"       Press Ctrl+C anytime to stop and restore all Hyprland options immediately.",
+        f"  Mode: {stimulus_note}\n"
+        f"  Press Ctrl+C anytime to stop, close test windows, and restore all Hyprland options immediately.",
         flush=True,
     )
 
     def handle_sig(_signum, _frame):
         raise KeyboardInterrupt()
 
+    stimulus_desc = "static"
     prev_sigterm = signal.signal(signal.SIGTERM, handle_sig)
     try:
-        for idx, (name, spec) in enumerate(active_effects, 1):
-            opt = spec["option"]
-            orig_val = current.get(opt)
+        idx = 0
 
-            print(f"[{idx}/{len(active_effects)} · {name}] Measuring baseline ({opt}={orig_val})...", flush=True)
-            base_before = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
-            cand_w = None
-            try:
-                _hypr_set(opt, spec["test_value"])
-                print(f"[{idx}/{len(active_effects)} · {name}] Measuring candidate ({opt}={spec['test_value']})...", flush=True)
-                cand_w = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
-            finally:
-                _hypr_set(opt, orig_val)
-            print(f"[{idx}/{len(active_effects)} · {name}] Restored {opt}={orig_val}. Verifying baseline...", flush=True)
-            base_after = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
-            base_avg = (
-                round((base_before + base_after) / 2.0, 2)
-                if (base_before is not None and base_after is not None)
-                else base_before
-            )
-            trials.append(
-                {
-                    "name": name,
-                    "option": opt,
-                    "description": spec["meaning"],
-                    "original_value": orig_val,
-                    "tested_value": spec["test_value"],
-                    "baseline_before_w": base_before,
-                    "baseline_after_w": base_after,
-                    "baseline_w": base_avg,
-                    "candidate_w": cand_w,
-                }
-            )
+        def run_group(group: list[tuple[str, dict]], mode_label: str) -> None:
+            nonlocal idx
+            for name, spec in group:
+                idx += 1
+                opt = spec["option"]
+                orig_val = current.get(opt)
+
+                print(f"[{idx}/{len(active_effects)} · {name}] Measuring baseline ({opt}={orig_val})...", flush=True)
+                base_before = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
+                cand_w = None
+                try:
+                    _hypr_set(opt, spec["test_value"])
+                    print(f"[{idx}/{len(active_effects)} · {name}] Measuring candidate ({opt}={spec['test_value']})...", flush=True)
+                    cand_w = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
+                finally:
+                    _hypr_set(opt, orig_val)
+                print(f"[{idx}/{len(active_effects)} · {name}] Restored {opt}={orig_val}. Verifying baseline...", flush=True)
+                base_after = _sample_window(bats, settle_secs, sample_secs)["watts_median"]
+                base_avg = (
+                    round((base_before + base_after) / 2.0, 2)
+                    if (base_before is not None and base_after is not None)
+                    else base_before
+                )
+                trials.append(
+                    {
+                        "name": name,
+                        "option": opt,
+                        "description": spec["meaning"],
+                        "stimulus": mode_label,
+                        "original_value": orig_val,
+                        "tested_value": spec["test_value"],
+                        "baseline_before_w": base_before,
+                        "baseline_after_w": base_after,
+                        "baseline_w": base_avg,
+                        "candidate_w": cand_w,
+                    }
+                )
+
+        if motion_effects:
+            if use_stimulus:
+                with CompositorMotionStimulus() as stim:
+                    stimulus_desc = stim.description if stim.active else "static"
+                    run_group(motion_effects, stimulus_desc)
+            else:
+                run_group(motion_effects, "static")
+
+        if static_effects:
+            run_group(static_effects, "static")
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
-    return trials
+    return trials, stimulus_desc
 
 
 def measure_plugins(settle_secs: int = 25, sample_secs: int = 45) -> list[dict]:
@@ -263,6 +445,9 @@ def format_human(report: dict) -> str:
 
     scorecard = report.get("scorecard") or []
     if scorecard:
+        stim = report.get("stimulus")
+        if stim and stim != "static":
+            lines.append(f"Stimulus: {stim}  (active-motion savings, not static idle)")
         lines.append("")
         lines.append(f"{'Item':<24} {'Base W':>7} {'Test W':>7} {'Saved':>7} {'+Hours':>7}  Verdict")
         lines.append("-" * 72)
@@ -287,6 +472,7 @@ def main() -> None:
     parser.add_argument("--effects", default="blur,animations,shadow,dim_inactive,vfr",
                         help="Comma-separated Hyprland effects to test (default: blur,animations,shadow,dim_inactive,vfr)")
     parser.add_argument("--plugins", action="store_true", help="Also A/B test enabled third-party Omarchy plugins")
+    parser.add_argument("--no-stimulus", action="store_true", help="Measure on static desktop without automated window-motion stimulus")
     parser.add_argument("--settle-secs", type=int, default=25)
     parser.add_argument("--sample-secs", type=int, default=45)
     parser.add_argument("--out", type=Path, default=None, help="Optionally write structured JSON report to this path")
@@ -301,6 +487,7 @@ def main() -> None:
             "enabled_user_plugins": _list_enabled_user_plugins(),
         }
         trials: list[dict] = []
+        stimulus_desc = "static"
         stay_awake_activated = False
         if not args.inspect:
             state_file = Path.home() / ".local/state/omarchy/indicators/stay-awake"
@@ -310,7 +497,13 @@ def main() -> None:
             try:
                 effect_names = [e.strip() for e in args.effects.split(",") if e.strip()]
                 if effect_names:
-                    trials.extend(measure_effects(effect_names, settle_secs=args.settle_secs, sample_secs=args.sample_secs))
+                    eff_trials, stimulus_desc = measure_effects(
+                        effect_names,
+                        settle_secs=args.settle_secs,
+                        sample_secs=args.sample_secs,
+                        use_stimulus=not args.no_stimulus,
+                    )
+                    trials.extend(eff_trials)
                 if args.plugins:
                     trials.extend(measure_plugins(settle_secs=args.settle_secs, sample_secs=args.sample_secs))
             finally:
@@ -319,6 +512,7 @@ def main() -> None:
 
         report = {
             "inspect": inspect_info,
+            "stimulus": stimulus_desc,
             "trials": trials,
             "scorecard": summarize_visual_budget(trials, full_wh=full_wh) if trials else [],
         }

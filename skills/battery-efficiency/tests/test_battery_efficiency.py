@@ -631,15 +631,23 @@ class DoctorAndTuneTests(unittest.TestCase):
                 {"name": "plugin:demo.cat"},
             ],
             "scorecard": [
-                {"name": "plugin:demo.cat", "savings_w": 0.9, "est_hours_gained": 1.2, "verdict": "high-savings"},
-                {"name": "blur", "savings_w": 0.35, "est_hours_gained": 0.5, "verdict": "moderate-savings"},
-                {"name": "shadow", "savings_w": 0.02, "est_hours_gained": 0.0, "verdict": "keep-as-is"},
+                {"name": "plugin:demo.cat", "baseline_w": 5.5, "candidate_w": 4.6, "savings_w": 0.9, "est_hours_gained": 1.2, "verdict": "high-savings"},
+                {"name": "blur", "baseline_w": 5.5, "candidate_w": 5.15, "savings_w": 0.35, "est_hours_gained": 0.5, "verdict": "moderate-savings"},
+                {"name": "shadow", "baseline_w": 5.5, "candidate_w": 5.48, "savings_w": 0.02, "est_hours_gained": 0.0, "verdict": "keep-as-is"},
             ],
         }
         vis_keys = [k for k, _ in wizard.build_visuals_post_actions(vis_report)]
         self.assertEqual(vis_keys[0], "disable_plugin:demo.cat")
         self.assertEqual(vis_keys[1], "set_hypr:decoration:blur:enabled:false")
         self.assertEqual(vis_keys[-1], "keep")
+
+        # Visuals scorecard clearly labels automated window-motion stimulus
+        vis_human = audit_visuals.format_human({
+            "inspect": {"hyprland_options": {}, "enabled_user_plugins": []},
+            "stimulus": "window-motion (2 static foot windows, 1.2s swap/focus/resize cadence)",
+            "scorecard": vis_report["scorecard"],
+        })
+        self.assertIn("active-motion savings, not static idle", vis_human)
 
 
 if __name__ == "__main__":

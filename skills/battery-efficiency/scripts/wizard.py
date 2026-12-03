@@ -658,8 +658,8 @@ def flow_visuals(plain: bool, on_battery: bool) -> bool:
         "Hyprland Visual Budget & Plugin Tax:",
         [
             ("inspect", "Instant read-only Hyprland visual options & Omarchy plugins"),
-            ("blur", f"Quick single-effect test: window blur only (~3.5 min, {batt_note})"),
-            ("effects", f"Full Hyprland effects sweep: blur, animations, shadows, dimming (~10 min, {batt_note})"),
+            ("animations", f"Quick single-effect test: animations with automated window motion (~3.5 min, {batt_note})"),
+            ("effects", f"Full active Hyprland effects sweep with automated window motion (~7-10 min, {batt_note})"),
             ("plugins", f"Measure third-party Omarchy plugins one at a time ({batt_note})"),
             ("back", "← Back"),
         ],
@@ -670,8 +670,8 @@ def flow_visuals(plain: bool, on_battery: bool) -> bool:
     if mode == "inspect":
         run_tool("audit-visuals.py", ["--inspect"])
         return True
-    if mode == "blur":
-        return _run_visuals_with_actions(["--effects", "blur"], plain)
+    if mode == "animations":
+        return _run_visuals_with_actions(["--effects", "animations"], plain)
     if mode == "effects":
         return _run_visuals_with_actions([], plain)
     if mode == "plugins":
