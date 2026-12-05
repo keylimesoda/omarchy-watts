@@ -76,14 +76,14 @@ Every capability lives in a small, zero-dependency Python 3 stdlib script under 
 
 | Tool | What it does | Root required? |
 |---|---|---|
-| **`doctor.py`** | 8-second triage grading `QUICK_WIN`, `ADVISORY`, `NEEDS_AUDIT`, and `PASS` across Wi-Fi, NVMe, Omarchy idle/plugins, Hyprland VFR/blur, AMD `amd_pstate`, NVIDIA/hybrid dGPU `D3cold`, VA-API video decode, OLED/IPS themes, hardware-class idle wattage targets, and busy background apps/services. Includes `--share` Markdown card. | No |
+| **`doctor.py`** | 8-second triage grading `QUICK_WIN`, `ADVISORY`, `NEEDS_AUDIT`, and `PASS` across Wi-Fi, NVMe, Omarchy idle/plugins, Hyprland VFR/blur, AMD `amd_pstate`, NVIDIA/hybrid dGPU `D3cold`, stuck Bluetooth discovery & disconnected Wi-Fi scanning, VA-API drivers & `mpv` `hwdec`, cached `fwupdmgr` BIOS/EC/NVMe updates, OLED/IPS themes, hardware-class idle wattage targets, and busy background apps/orphaned services. Includes `--share` Markdown card. | No |
 | **`tune.py`** | Transactional recipe engine (`list` / `plan` / `apply` / `status` / `revert --all`). Backs up original files and runtime state to `~/.local/state/omarchy-watts/applied.json` before every change. Enables battery-only auto-dim cleanly via `omarchy-watts` (or standalone `local.idle-dim`). | Only for `/etc` recipes |
 | **`audit-display.py`** | Reversible brightness sweep (`15% → 100%` + optional DPMS screen-off and keyboard backlight sweep) mapping watts and estimated battery hours to find your display's efficiency knee. | No |
 | **`audit-themes.py`** | Parses `colors.toml` across `/usr/share/omarchy/themes` and `~/.config/omarchy/themes`, scores linear luminance and OLED RGB subpixel power weighting, gives honest IPS vs. OLED advice, and supports reversible `--measure-live` A/B theme tests. | No |
 | **`audit-visuals.py`** | Reversibly A/B tests Hyprland `blur`, `animations`, `shadow`, `misc:vfr`, and third-party Omarchy plugins one at a time, producing a "Keep vs. Cut" scorecard. | No |
 | **`snapshot.py`** | Full raw hardware, per-policy CPU, GPU driver/runtime PM, panel, battery, and Omarchy JSON snapshot. | No |
 | **`audit-phases.py`** | Controlled A/B Hyprland workspace isolation (active → empty → restored) and battery-only `--quiet` baseline sampling. | No |
-| **`audit-collect.py`** | Opt-in read-only hardware collector: `turbostat`, `powertop --csv`, Intel `i915` (`intel_gpu_top`), Intel `xe` per-GT sysfs, AMD `amdgpu` sysfs/hwmon, Intel `pmc_core`, AMD `amd_pmc`, and eDP PSR. | Opt-in (`sudo` / `pkexec`) |
+| **`audit-collect.py`** | Opt-in read-only hardware collector: `turbostat`, `powertop --csv`, Intel `i915` (`intel_gpu_top`, `dmc`/`fbc`/`guc`/`huc`), Intel `xe` per-GT sysfs, AMD `amdgpu` sysfs/hwmon, Intel `pmc_core`, AMD `amd_pmc`, eDP PSR, and vendor BIOS power/sleep attributes (`/sys/class/firmware-attributes/`). | Opt-in (`sudo` / `pkexec`) |
 | **`benchmark-workloads.py` & `audit-suspend.py`** | Repeatable fixed-workload joule/watt measurement and overnight before/after suspend & S0ix energy accounting (supporting both `energy_now` and `charge_now * voltage_now` batteries). | No |
 
 ---
@@ -108,7 +108,7 @@ Designed to stay out of the way and never become part of the battery drain itsel
 - **Zero recurring subprocesses:** after startup discovery, polls sysfs every 250 ms via Quickshell's native `FileView`—no background shell loops, no network, no continuous animation, no disk writes.
 - **Smart redraws:** new sensor values paint immediately; unchanged readings advance the sparkline once per second.
 - **Readable scale:** fixed 0–20 W range under normal loads (auto-expanding in 10 W steps on heavier draw) with a subtle dotted **5 W reference line**, theme-matched foreground ink, horizontal and vertical bar support, and visible gaps across suspend or AC transitions.
-- **Click dropdown menu:** click the Watts widget in your bar to see 2-minute min/max/average watts, toggle **Auto-dim on battery** (dims your screen to 10% after 60 s idle on battery, pauses/restores automatically on AC, and still dims even when Stay Awake is on while respecting fullscreen media inhibitors), or launch the **Battery Optimizer** wizard in one click.
+- **Click dropdown menu:** click the Watts widget in your bar to see 2-minute min/max/average watts, your live component-based **Efficiency Target** & expandable power budget breakdown, toggle **Auto-dim on battery** (dims your screen to 10% after 60 s idle on battery, pauses/restores automatically on AC, and still dims even when Stay Awake is on while respecting fullscreen media inhibitors), or launch the **Battery Optimizer** wizard in one click.
 - **Honest AC state:** displays `AC` while plugged in because battery discharge cannot measure total wall consumption.
 
 > **Sensor lag tip:** Many laptop embedded controllers refresh their battery power register every 5–10 seconds even when polled faster. Wait 25–30 seconds for each experiment to settle before judging the result.
