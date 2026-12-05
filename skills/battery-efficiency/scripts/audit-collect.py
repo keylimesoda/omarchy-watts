@@ -134,6 +134,89 @@ def capture_pmc(out, label):
                 pass
 
 
+_BIOS_POWER_KEYWORDS = (
+    "sleep",
+    "power",
+    "thermal",
+    "cpu",
+    "pcie",
+    "usb",
+    "thunderbolt",
+    "wake",
+    "battery",
+    "charge",
+    "speedstep",
+    "turbo",
+    "cstate",
+    "graphics",
+    "bluetooth",
+    "wireless",
+)
+_BIOS_SKIP_KEYWORDS = ("password", "passphrase", "secret", "key", "pin", "token", "certificate", "hash")
+
+
+def capture_bios_attributes(
+    out: Path,
+    log=None,
+    root: Path = Path("/sys/class/firmware-attributes"),
+) -> dict:
+    """Read-only snapshot of vendor BIOS power/sleep attributes (ThinkPad thinklmi, Dell, HP)."""
+    if not root.is_dir():
+        return {}
+    collected: dict[str, dict[str, dict]] = {}
+    for driver_dir in sorted(root.iterdir()):
+        attrs_dir = driver_dir / "attributes"
+        if not attrs_dir.is_dir():
+            continue
+        driver_attrs: dict[str, dict] = {}
+        for attr in sorted(attrs_dir.iterdir()):
+            if not attr.is_dir():
+                continue
+            low = attr.name.lower()
+            if any(bad in low for bad in _BIOS_SKIP_KEYWORDS):
+                continue
+            if not any(kw in low for kw in _BIOS_POWER_KEYWORDS):
+                continue
+            cur = read_text(attr / "current_value")
+            if not cur:
+                continue
+            entry: dict = {"current_value": cur}
+            pos = read_text(attr / "possible_values")
+            if pos:
+                entry["possible_values"] = pos
+            driver_attrs[attr.name] = entry
+        if driver_attrs:
+            collected[driver_dir.name] = driver_attrs
+    if collected:
+        try:
+            (out / "bios_attributes.json").write_text(json.dumps(collected, indent=2) + "\n")
+        except OSError as exc:
+            if log is not None:
+                log.write(f"bios_attributes.json: {exc}\n")
+    return collected
+
+
+def capture_i915_debugfs(out: Path, log=None, dri_root: Path = Path("/sys/kernel/debug/dri")) -> None:
+    """Capture read-only Intel i915 power/firmware debugfs snapshots when present."""
+    if not dri_root.is_dir():
+        return
+    targets = (
+        ("*/i915_edp_psr_status", "panel-self-refresh.txt"),
+        ("*/i915_dmc_info", "i915_dmc_info.txt"),
+        ("*/i915_fbc_status", "i915_fbc_status.txt"),
+        ("*/gt0/uc/guc_info", "i915_guc_info.txt"),
+        ("*/gt0/uc/huc_info", "i915_huc_info.txt"),
+    )
+    for pattern, dest_name in targets:
+        for src in sorted(dri_root.glob(pattern)):
+            try:
+                (out / dest_name).write_text(src.read_text(errors="replace"))
+                break
+            except OSError as exc:
+                if log is not None:
+                    log.write(f"{src}: {exc}\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Read-only privileged battery hardware collector.")
     parser.add_argument("--out", required=True, help="Output directory for raw audit files")
@@ -241,12 +324,8 @@ def main() -> None:
                     except OSError as exc:
                         log.write(f"{src}: {exc}\n")
 
-        for psr in sorted(Path("/sys/kernel/debug/dri").glob("*/i915_edp_psr_status")):
-            try:
-                (out / "panel-self-refresh.txt").write_text(psr.read_text(errors="replace"))
-                break
-            except OSError as exc:
-                log.write(f"{psr}: {exc}\n")
+        capture_i915_debugfs(out, log)
+        capture_bios_attributes(out, log)
 
         for amd_psr in sorted(Path("/sys/kernel/debug/dri").glob("*/eDP-*/psr_state")):
             try:

@@ -176,6 +176,7 @@ OPTIONAL_USER_SERVICES: dict[str, tuple[str, str]] = {
     "nextcloud.service": ("Nextcloud sync", "Runs background cloud sync checks over Wi-Fi."),
     "ollama.service": ("Local AI server (Ollama)", "Keeps a local model server running in the background."),
     "kdeconnectd.service": ("KDE Connect", "Keeps LAN discovery and phone sync active."),
+    "omarchy-quickshare.service": ("Quick Share (BLE/mDNS)", "Keeps Bluetooth discovery and mDNS running continuously, preventing USB/xHCI autosuspend."),
 }
 
 
@@ -241,10 +242,16 @@ def analyze_background_drains(snap: dict) -> dict:
 
     optional_services: list[dict] = []
     seen_units: set[str] = set()
+    user_plugins = (snap.get("omarchy") or {}).get("user_plugins") or []
+    disabled_plugin_ids = {
+        str(p.get("id")) for p in user_plugins if isinstance(p, dict) and p.get("enabled") is False
+    }
     for unit in running_units:
         if unit in OPTIONAL_USER_SERVICES and unit not in seen_units:
             seen_units.add(unit)
             fname, why = OPTIONAL_USER_SERVICES[unit]
+            if unit == "omarchy-quickshare.service" and "macondo.quickshare" in disabled_plugin_ids:
+                why = "Bar plugin (macondo.quickshare) is disabled, yet this daemon still keeps Bluetooth/mDNS scanning active."
             optional_services.append({"unit": unit, "name": fname, "why": why})
 
     return {
@@ -546,16 +553,111 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
                 tool="audit-themes.py",
             )
 
-    # 12. Hardware video decode (VA-API)
+    # 12. Hardware video decode (VA-API + mpv)
     vdec = pi.get("video_decode") or {}
     vainfo = vdec.get("vainfo")
-    if vainfo is not None and (not vainfo.get("available") or vainfo.get("decode_profile_count", 0) == 0):
+    vaapi_drivers = vdec.get("vaapi_drivers") or []
+    gpu_driver_names = {str(g.get("driver", "")).lower() for g in (pi.get("gpu_drivers") or [])}
+    if vainfo is not None:
+        if not vainfo.get("available") or vainfo.get("decode_profile_count", 0) == 0:
+            add(
+                "vaapi-video-decode",
+                "ADVISORY",
+                "Hardware video decode (VA-API) appears unavailable or unconfigured",
+                "Software video decoding in browsers can add 4–8 W during video playback/calls. Check libva driver and browser Wayland VA-API flags.",
+                est_impact="3.0–8.0 W during video",
+            )
+        else:
+            add(
+                "vaapi-video-decode",
+                "PASS",
+                f"Hardware video decode (VA-API) is available ({vainfo.get('decode_profile_count')} profiles)",
+                "Browser and media players can offload video decode to the GPU.",
+            )
+    elif gpu_driver_names:
+        expected_drivers: tuple[str, ...] = ()
+        if gpu_driver_names & {"i915", "xe"}:
+            expected_drivers = ("iHD_drv_video.so", "i965_drv_video.so")
+        elif "amdgpu" in gpu_driver_names:
+            expected_drivers = ("radeonsi_drv_video.so",)
+        if expected_drivers:
+            matched = [d for d in expected_drivers if d in vaapi_drivers]
+            if matched:
+                add(
+                    "vaapi-video-decode",
+                    "PASS",
+                    f"Hardware video decode driver installed ({matched[0]})",
+                    "VA-API driver is present for GPU-accelerated video playback.",
+                )
+            elif vaapi_drivers is not None and "vaapi_drivers" in vdec:
+                pkg_hint = "intel-media-driver" if (gpu_driver_names & {"i915", "xe"}) else "mesa"
+                add(
+                    "vaapi-video-decode",
+                    "ADVISORY",
+                    f"Expected VA-API driver missing ({'/'.join(expected_drivers)})",
+                    f"Software video decoding can add 3–8 W during playback/calls. Install {pkg_hint} and verify with ffmpeg or vainfo.",
+                    est_impact="3.0–8.0 W during video",
+                )
+
+    mpv_info = vdec.get("mpv") or {}
+    if mpv_info.get("installed"):
+        mpv_hwdec = (mpv_info.get("hwdec") or "").strip().lower()
+        if not mpv_hwdec or mpv_hwdec == "no":
+            add(
+                "mpv-hwdec",
+                "ADVISORY",
+                "mpv is installed without hardware video decoding (hwdec)",
+                "Add 'hwdec=vaapi' (or 'hwdec=auto-safe') to ~/.config/mpv/mpv.conf so local/yt-dlp playback uses the GPU instead of CPU.",
+                est_impact="2.0–6.0 W during video",
+            )
+
+    # 12b. Radio state: stuck Bluetooth discovery & disconnected Wi-Fi scanning
+    radio = pi.get("radio_state") or {}
+    bt = radio.get("bluetooth") or {}
+    if bt.get("discovering") is True:
+        conn_n = int(bt.get("connected_count") or 0)
+        usb_bt = bt.get("usb_bt_devices") or []
+        usb_active = any(u.get("runtime_status") == "active" for u in usb_bt)
+        usb_note = " and keeping USB/xHCI active" if usb_active else ""
         add(
-            "vaapi-video-decode",
+            "bluetooth-discovering",
             "ADVISORY",
-            "Hardware video decode (VA-API) appears unavailable or unconfigured",
-            "Software video decoding in browsers can add 4–8 W during video playback/calls. Check libva driver and browser Wayland VA-API flags.",
-            est_impact="3.0–8.0 W during video",
+            f"Bluetooth is actively scanning (Discovering: yes, {conn_n} connected){usb_note}",
+            "Continuous BLE/Bluetooth discovery blocks USB/xHCI autosuspend and triggers D-Bus wakeups across audio/shell daemons. Check BLE scanners like omarchy-quickshare.service or run 'bluetoothctl scan off'.",
+            est_impact="0.4–1.2 W",
+        )
+    elif bt.get("powered") is True and bt.get("discovering") is False:
+        usb_bt = bt.get("usb_bt_devices") or []
+        if usb_bt and all(u.get("runtime_status") == "suspended" for u in usb_bt):
+            add(
+                "bluetooth-idle",
+                "PASS",
+                "Bluetooth is idle and USB-suspended",
+                "Idle Bluetooth with discovery off autosuspends cleanly with negligible draw.",
+            )
+
+    if radio.get("wifi_disconnected_powered") is True:
+        add(
+            "wifi-disconnected-scanning",
+            "ADVISORY",
+            "Wi-Fi is powered on but not connected to a network",
+            "When offline (e.g., traveling), an unassociated Wi-Fi radio periodically scans for networks. Turn Wi-Fi off / Airplane Mode when you don't need connectivity.",
+            est_impact="0.2–0.5 W",
+        )
+
+    # 12c. Pending BIOS / EC / NVMe firmware updates (cached fwupdmgr metadata)
+    fw_upd = pi.get("firmware_updates") or {}
+    pending_fw = fw_upd.get("updates") or []
+    if pending_fw:
+        items = ", ".join(
+            f"{u['name']} ({u['current_version']}→{u['latest_version']})" if u.get("current_version") and u.get("latest_version") else str(u.get("name", "Firmware"))
+            for u in pending_fw[:3]
+        )
+        add(
+            "firmware-updates",
+            "ADVISORY",
+            f"Pending firmware update(s): {items}",
+            "BIOS/EC/NVMe firmware updates frequently include S0ix, C-state, and thermal efficiency fixes. Plug into AC and run 'fwupdmgr update' when convenient.",
         )
 
     # 13. Audio HDA codec power_save
@@ -634,10 +736,15 @@ def analyze_report(snap: dict, theme_report: dict | None = None) -> dict:
         "omarchy-idle": 4,
         "idle-dim-service": 5,
         "nvme-runtime-pm": 6,
-        "busy-background-apps": 7,
-        "optional-background-services": 8,
-        "display-brightness": 9,
-        "omarchy-theme": 10,
+        "bluetooth-discovering": 7,
+        "busy-background-apps": 8,
+        "optional-background-services": 9,
+        "wifi-disconnected-scanning": 10,
+        "vaapi-video-decode": 11,
+        "mpv-hwdec": 12,
+        "display-brightness": 13,
+        "omarchy-theme": 14,
+        "firmware-updates": 15,
     }
     findings.sort(key=lambda f: (order.get(f["severity"], 9), impact_rank.get(f["id"], 50), f["id"]))
     quick_wins = [f for f in findings if f["severity"] == "QUICK_WIN"]

@@ -309,16 +309,55 @@ def acpi_enabled_wakeups(wakeup_path: Path = Path("/proc/acpi/wakeup")) -> list[
     return enabled
 
 
-def video_decode_info(home: Path | None = None) -> dict:
-    """Inspect hardware video decode tooling and browser Wayland/VA-API flag files."""
+def video_decode_info(home: Path | None = None, dri_dirs: list[Path] | None = None) -> dict:
+    """Inspect hardware video decode tooling, VA-API drivers, mpv, and browser flag files."""
     home = home or Path.home()
     flag_files: dict[str, list[str]] = {}
-    for name in ("chromium-flags.conf", "brave-flags.conf", "chrome-flags.conf", "electron-flags.conf"):
+    for name in (
+        "chromium-flags.conf",
+        "microsoft-edge-stable-flags.conf",
+        "brave-flags.conf",
+        "chrome-flags.conf",
+        "electron-flags.conf",
+    ):
         p = home / ".config" / name
         if p.is_file():
             raw = read(p) or ""
             lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
             flag_files[name] = lines
+
+    search_dirs = dri_dirs if dri_dirs is not None else [
+        Path("/usr/lib/dri"),
+        Path("/usr/lib64/dri"),
+        Path("/usr/lib/x86_64-linux-gnu/dri"),
+    ]
+    vaapi_drivers: list[str] = []
+    seen_drv: set[str] = set()
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for drv in sorted(d.glob("*_drv_video.so")):
+            if drv.name not in seen_drv:
+                seen_drv.add(drv.name)
+                vaapi_drivers.append(drv.name)
+
+    mpv_installed = bool(shutil.which("mpv"))
+    mpv_hwdec: str | None = None
+    mpv_cfg_path: str | None = None
+    for cfg in (home / ".config/mpv/mpv.conf", Path("/etc/mpv/mpv.conf")):
+        if not cfg.is_file():
+            continue
+        raw = read(cfg) or ""
+        for ln in raw.splitlines():
+            clean = ln.split("#", 1)[0].strip()
+            if not clean:
+                continue
+            m = re.match(r"^hwdec\s*=\s*(.+)$", clean)
+            if m:
+                mpv_hwdec = m.group(1).strip()
+                mpv_cfg_path = str(cfg)
+        if mpv_hwdec is not None:
+            break
 
     vainfo_summary = None
     if shutil.which("vainfo"):
@@ -331,8 +370,135 @@ def video_decode_info(home: Path | None = None) -> dict:
         }
     return {
         "vainfo": vainfo_summary,
+        "vaapi_drivers": vaapi_drivers,
         "browser_flag_files": flag_files,
+        "mpv": {
+            "installed": mpv_installed,
+            "hwdec": mpv_hwdec,
+            "config_path": mpv_cfg_path,
+        },
     }
+
+
+def radio_state_info(
+    usb_root: Path = Path("/sys/bus/usb/devices"),
+    net_root: Path = Path("/sys/class/net"),
+    rfkill_root: Path = Path("/sys/class/rfkill"),
+) -> dict:
+    """Inspect Bluetooth discovery/USB suspend state and Wi-Fi association state (zero-root)."""
+    bt: dict = {
+        "powered": None,
+        "discovering": None,
+        "discoverable": None,
+        "connected_count": 0,
+        "usb_bt_devices": [],
+    }
+    if shutil.which("bluetoothctl"):
+        show = command(["bluetoothctl", "show"])
+        if show.get("returncode") == 0:
+            for ln in show.get("stdout", "").splitlines():
+                s = ln.strip()
+                if s.startswith("Powered:"):
+                    bt["powered"] = s.split(":", 1)[1].strip().lower() == "yes"
+                elif s.startswith("Discovering:"):
+                    bt["discovering"] = s.split(":", 1)[1].strip().lower() == "yes"
+                elif s.startswith("Discoverable:"):
+                    bt["discoverable"] = s.split(":", 1)[1].strip().lower() == "yes"
+        conn = command(["bluetoothctl", "devices", "Connected"])
+        if conn.get("returncode") == 0:
+            bt["connected_count"] = sum(
+                1 for ln in conn.get("stdout", "").splitlines() if ln.strip().startswith("Device ")
+            )
+
+    if usb_root.is_dir():
+        for dev in sorted(usb_root.iterdir()):
+            cls = (read(dev / "bDeviceClass") or "").lower()
+            if cls == "e0":
+                vid = read(dev / "idVendor") or ""
+                pid = read(dev / "idProduct") or ""
+                bt["usb_bt_devices"].append(
+                    {
+                        "device": dev.name,
+                        "vendor_product": f"{vid}:{pid}" if vid and pid else "",
+                        "runtime_status": read(dev / "power/runtime_status") or "",
+                    }
+                )
+
+    wlan_rfkill_blocked = False
+    if rfkill_root.is_dir():
+        for rf in sorted(rfkill_root.glob("rfkill*")):
+            if (read(rf / "type") or "").lower() == "wlan":
+                if read(rf / "soft") == "1" or read(rf / "hard") == "1":
+                    wlan_rfkill_blocked = True
+
+    wifi_interfaces: list[dict] = []
+    if net_root.is_dir():
+        for iface in sorted(net_root.glob("wl*")):
+            operstate = (read(iface / "operstate") or "").lower()
+            connected = operstate == "up"
+            if shutil.which("iw"):
+                link = command(["iw", "dev", iface.name, "link"])
+                if link.get("returncode") == 0:
+                    out = link.get("stdout", "")
+                    if out.startswith("Connected to"):
+                        connected = True
+                    elif out.startswith("Not connected"):
+                        connected = False
+            wifi_interfaces.append(
+                {
+                    "name": iface.name,
+                    "operstate": operstate,
+                    "connected": connected,
+                    "rfkill_blocked": wlan_rfkill_blocked,
+                }
+            )
+
+    wifi_disconnected_powered = any(
+        (not w["connected"]) and (not w["rfkill_blocked"]) for w in wifi_interfaces
+    )
+    return {
+        "bluetooth": bt,
+        "wifi_interfaces": wifi_interfaces,
+        "wifi_disconnected_powered": wifi_disconnected_powered,
+    }
+
+
+def firmware_updates_info() -> dict:
+    """Query cached fwupdmgr metadata for pending BIOS/EC/NVMe firmware updates (offline, fast)."""
+    if not shutil.which("fwupdmgr"):
+        return {"available": False, "updates": []}
+    res = command(["fwupdmgr", "get-updates", "--json", "--no-authenticate"])
+    rc = res.get("returncode")
+    if rc == 2:
+        return {"available": True, "updates": []}
+    raw = res.get("stdout", "")
+    if not raw:
+        return {"available": True, "updates": []}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"available": True, "updates": []}
+    updates: list[dict] = []
+    for dev in data.get("Devices") or []:
+        if not isinstance(dev, dict):
+            continue
+        rels = dev.get("Releases") or []
+        upgrades = [
+            r for r in rels
+            if isinstance(r, dict) and ("is-upgrade" in (r.get("Flags") or []) or not r.get("Flags"))
+        ]
+        if not upgrades:
+            continue
+        top = upgrades[0]
+        updates.append(
+            {
+                "name": str(dev.get("Name") or "Firmware"),
+                "current_version": str(dev.get("Version") or ""),
+                "latest_version": str(top.get("Version") or ""),
+                "urgency": str(top.get("Urgency") or ""),
+            }
+        )
+    return {"available": True, "updates": updates}
 
 
 def read_omarchy_watts_settings(home: Path | None = None) -> dict:
@@ -429,6 +595,8 @@ def inventory():
         "pcie_aspm_policy": read(Path("/sys/module/pcie_aspm/parameters/policy")),
         "snd_hda_power_save": read(Path("/sys/module/snd_hda_intel/parameters/power_save")),
         "video_decode": video_decode_info(),
+        "radio_state": radio_state_info(),
+        "firmware_updates": firmware_updates_info(),
         "firmware_packages": command(["pacman", "-Q", "linux-firmware", "linux-firmware-intel", "linux-firmware-amdgpu", "mesa"])
             if shutil.which("pacman") else command(["rpm", "-q", "linux-firmware", "intel-gpu-firmware", "amd-gpu-firmware", "mesa-dri-drivers"]),
     }

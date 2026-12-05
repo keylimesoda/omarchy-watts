@@ -62,7 +62,8 @@ python3 <skill-dir>/scripts/doctor.py --seconds 10
 (Need the full raw JSON for deeper inspection? Run `python3 <skill-dir>/scripts/snapshot.py --seconds 60`.)
 
 Review what `doctor.py` surfaces immediately:
-- **Platform & panel:** CPU/GPU vendor, hybrid dGPU `D3cold` status (a dGPU stuck `active` is a 5–15 W leak—consult [`references/hybrid-gpu.md`](references/hybrid-gpu.md) immediately), `amd_pstate` status on AMD ([`references/amd-ryzen.md`](references/amd-ryzen.md)), power-policy daemon conflicts, VA-API decode status, and conservative IPS vs. OLED panel classification.
+- **Platform & panel:** CPU/GPU vendor, hybrid dGPU `D3cold` status (a dGPU stuck `active` is a 5–15 W leak—consult [`references/hybrid-gpu.md`](references/hybrid-gpu.md) immediately), `amd_pstate` status on AMD ([`references/amd-ryzen.md`](references/amd-ryzen.md)), power-policy daemon conflicts, VA-API decode driver & `mpv` `hwdec` status (or verify H.264/HEVC/VP9/AV1 via `ffmpeg -hwaccel vaapi` when `vainfo` is absent), cached `fwupdmgr` BIOS/EC/NVMe firmware updates, and conservative IPS vs. OLED panel classification.
+- **Radios & orphaned services:** Watch for Bluetooth stuck in `Discovering: yes` (blocks USB/xHCI autosuspend and triggers D-Bus wakeups across `wireplumber`/`quickshell` — e.g. `omarchy-quickshare.service` running after its bar plugin is disabled; idle Bluetooth with `Discovering: no` autosuspends cleanly and doesn't need to be powered off), or Wi-Fi powered on while disconnected (offline periodic SSID scans).
 - **Tier-1 Quick Wins:** Wi-Fi `power_save` off, NVMe PCI runtime PM `on`, Omarchy animated screensaver enabled, missing `local.idle-dim` pre-lock dimmer, Hyprland `misc:vfr` disabled, or non-`power-saver` profile on battery.
 - **Realistic expectations:** Frame results in **both Watts and real battery hours** using the laptop's actual `full_wh`.
 
@@ -127,7 +128,7 @@ Inspect `$OUT/`:
 - `turbostat.tsv`: `PkgWatt`, `CorWatt`, `GFXWatt`, `Busy%`, `GFX%rc6`, `Pkg%pc8`, `Pk%pc10`. Never mix RAPL domains with battery `power_now`.
 - `gpu.json` (i915), `xe_gpu.jsonl` (Xe per-GT residency/frequency), or `amd_gpu.jsonl` (AMD `gpu_busy_percent` + `hwmon` power).
 - `powertop.csv`: separate post-window wakeup/device breakdown (event counts, not calibrated watts).
-- `package_cstate_show.*` / `ltr_show.*` / `substate_residencies.*` (Intel `pmc_core`), `amd_pmc_s0ix_stats.txt` / `amd_pmc_smu_fw_info.txt` (AMD), and `panel-self-refresh.txt` / `amd-panel-self-refresh.txt`.
+- `package_cstate_show.*` / `ltr_show.*` / `substate_residencies.*` (Intel `pmc_core` — if `PMC0:XHCI` shows non-zero Snoop LTR, check USB/Bluetooth discovery!), `amd_pmc_s0ix_stats.txt` / `amd_pmc_smu_fw_info.txt` (AMD), `panel-self-refresh.txt` / `amd-panel-self-refresh.txt`, `i915_{dmc_info,fbc_status,guc_info,huc_info}.txt`, and `bios_attributes.json` (vendor BIOS power/sleep settings via `/sys/class/firmware-attributes/`).
 
 ### Phase 5 — Durability Verification, Quiet Floor & Shareable Summary
 

@@ -85,6 +85,8 @@ PLAIN_HEALTHY: dict[str, str] = {
     "hyprland-vfr": "Variable Frame Rate",
     "hybrid-dgpu-active": "Dedicated GPU sleeping",
     "amd-pstate-mode": "CPU power scaling",
+    "bluetooth-idle": "Bluetooth sleeping",
+    "vaapi-video-decode": "Hardware video decode",
 }
 
 
@@ -1078,6 +1080,132 @@ def _flow_ai_deep_dive(doc: dict, plain: bool) -> None:
             pause(plain)
 
 
+def _run_vaapi_ffmpeg_check(plain: bool) -> None:
+    """Run a quick ~2s hardware VA-API decode check via ffmpeg on /dev/dri/renderD128."""
+    import tempfile
+
+    render_nodes = sorted(Path("/dev/dri").glob("renderD*"))
+    if not render_nodes or not shutil.which("ffmpeg"):
+        _render_card("Video Decode Test", ["ffmpeg or /dev/dri/renderD* not available."], plain=plain)
+        pause(plain)
+        return
+    dev = str(render_nodes[0])
+    results: list[str] = [f"Render device: {dev}", ""]
+    with tempfile.TemporaryDirectory(prefix="omarchy-watts-vaapi-") as td:
+        for label, enc in (("H.264", "libx264"), ("HEVC", "libx265"), ("VP9", "libvpx-vp9"), ("AV1", "libsvtav1")):
+            clip = Path(td) / f"test_{label.lower()}.mkv"
+            gen = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                 "testsrc2=duration=0.3:size=640x360:rate=24", "-c:v", enc, "-y", str(clip)],
+                capture_output=True, text=True, timeout=15,
+            )
+            if gen.returncode != 0 or not clip.is_file():
+                results.append(f"  {label:<6s} skipped (encoder {enc} unavailable)")
+                continue
+            dec = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-hwaccel", "vaapi",
+                 "-hwaccel_device", dev, "-hwaccel_output_format", "vaapi",
+                 "-i", str(clip), "-f", "null", "-"],
+                capture_output=True, text=True, timeout=15,
+            )
+            status = "PASS (GPU hardware decode)" if dec.returncode == 0 else "FAIL / unsupported on this GPU"
+            results.append(f"  {label:<6s} {status}")
+    _clear_screen(plain)
+    _render_card("VA-API Hardware Video Decode Test", results, plain=plain)
+    pause(plain)
+
+
+def _flow_hardware_video_check(doc: dict, plain: bool) -> bool:
+    """Read-only summary of BIOS/firmware, radios, drivers, and hardware video decode."""
+    changed = False
+    snap = doc.get("snapshot") or {}
+    pi = snap.get("platform_inventory") or {}
+    bios = pi.get("bios") or {}
+    fw = pi.get("firmware_updates") or {}
+    radio = pi.get("radio_state") or {}
+    bt = radio.get("bluetooth") or {}
+    vdec = pi.get("video_decode") or {}
+    mpv = vdec.get("mpv") or {}
+
+    while True:
+        _clear_screen(plain)
+        lines: list[str] = []
+        bios_ver = bios.get("bios_version") or "unknown"
+        bios_date = f" ({bios['bios_date']})" if bios.get("bios_date") else ""
+        lines.append(f"BIOS:      {bios_ver}{bios_date}  |  Sleep: {pi.get('sleep_mode') or 'unknown'}")
+        pending_fw = fw.get("updates") or []
+        if pending_fw:
+            fw_str = ", ".join(f"{u['name']} ({u['current_version']}→{u['latest_version']})" for u in pending_fw[:3])
+            lines.append(f"Firmware:  Update(s) available: {fw_str}  (run 'fwupdmgr update' on AC)")
+        elif fw.get("available"):
+            lines.append("Firmware:  Up to date (cached fwupdmgr check)")
+        else:
+            lines.append("Firmware:  fwupdmgr not installed")
+
+        bt_state = "unknown"
+        if bt.get("powered") is False:
+            bt_state = "Off"
+        elif bt.get("powered") is True:
+            disc = "SCANNING" if bt.get("discovering") else "idle"
+            usb_bt = bt.get("usb_bt_devices") or []
+            usb_s = ", ".join(u.get("runtime_status") or "?" for u in usb_bt)
+            bt_state = f"On ({disc}, {bt.get('connected_count', 0)} connected" + (f", USB: {usb_s})" if usb_s else ")")
+        lines.append(f"Bluetooth: {bt_state}")
+
+        wifis = radio.get("wifi_interfaces") or []
+        if wifis:
+            w_str = ", ".join(
+                f"{w['name']} ({'connected' if w.get('connected') else ('rfkill-off' if w.get('rfkill_blocked') else 'disconnected')})"
+                for w in wifis
+            )
+            lines.append(f"Wi-Fi:     {w_str}")
+
+        drivers = ", ".join(vdec.get("vaapi_drivers") or []) or "none detected"
+        lines.append(f"VA-API:    {drivers}")
+        bflags = ", ".join(sorted((vdec.get("browser_flag_files") or {}).keys())) or "none"
+        lines.append(f"Browsers:  flag files found: {bflags}")
+        if mpv.get("installed"):
+            hwdec_val = mpv.get("hwdec") or "unset (CPU software decode)"
+            lines.append(f"mpv:       hwdec={hwdec_val}")
+
+        _render_card("Drivers, Firmware, Radios & Video Playback", lines, plain=plain)
+
+        opts: list[tuple[str, str]] = []
+        if bt.get("discovering") is True and shutil.which("bluetoothctl"):
+            opts.append(("stop_bt_scan", "Stop active Bluetooth scanning (bluetoothctl scan off)"))
+        if mpv.get("installed") and not ((mpv.get("hwdec") or "").strip().lower() not in ("", "no")):
+            opts.append(("enable_mpv_hwdec", "Enable VA-API hardware decode in ~/.config/mpv/mpv.conf"))
+        if shutil.which("ffmpeg"):
+            opts.append(("test_vaapi", "Test hardware video decode live (H.264 / HEVC / VP9 / AV1, ~2s)"))
+        opts.append(("back", "← Back"))
+
+        choice = choose_one("What would you like to do?", opts, plain=plain)
+        if choice in (None, "back"):
+            return changed
+        if choice == "stop_bt_scan":
+            subprocess.run(["bluetoothctl", "scan", "off"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            bt["discovering"] = False
+            changed = True
+            print("Sent 'bluetoothctl scan off'. If scanning resumes, check BLE daemons like omarchy-quickshare.service.")
+            pause(plain)
+        elif choice == "enable_mpv_hwdec":
+            cfg = Path.home() / ".config/mpv/mpv.conf"
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            if cfg.exists():
+                existing = cfg.read_text(errors="replace")
+                if "hwdec=" not in existing:
+                    cfg.write_text(existing.rstrip() + "\n# Added by omarchy-watts\nhwdec=vaapi\n")
+            else:
+                cfg.write_text("# Hardware-accelerated video decoding on Wayland\nhwdec=vaapi\nvo=gpu-next\ngpu-context=wayland\n")
+            mpv["hwdec"] = "vaapi"
+            mpv["config_path"] = str(cfg)
+            changed = True
+            print(f"Enabled hardware video decoding in {cfg}")
+            pause(plain)
+        elif choice == "test_vaapi":
+            _run_vaapi_ffmpeg_check(plain)
+
+
 def _flow_optimize_further(doc: dict, status: dict, plain: bool) -> dict | None:
     on_battery = status["on_battery"]
     updated_doc: dict | None = None
@@ -1093,6 +1221,7 @@ def _flow_optimize_further(doc: dict, status: dict, plain: bool) -> dict | None:
         if on_battery:
             opts.append(("quiet_idle", "Measure true quiet idle (~30s hands-off)"))
         opts.append(("bg_apps", "Check busy background apps & services (instant)"))
+        opts.append(("hw_video", "Check drivers, firmware, radios & video playback (instant)"))
         if on_battery:
             opts.append(("bright_curve", "Find your screen's sweet-spot brightness (~5 min hands-off)"))
             if status.get("has_kbd"):
@@ -1128,6 +1257,10 @@ def _flow_optimize_further(doc: dict, status: dict, plain: bool) -> dict | None:
                 updated_doc = res_doc
                 status = summarize_human_status(updated_doc)
                 on_battery = status["on_battery"]
+        elif choice == "hw_video":
+            if _flow_hardware_video_check(updated_doc or doc, plain):
+                settings_changed = True
+                updated_doc = None
         elif choice == "bright_curve":
             if _run_display_flow(
                 [],

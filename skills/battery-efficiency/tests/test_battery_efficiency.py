@@ -960,6 +960,118 @@ class DoctorAndTuneTests(unittest.TestCase):
         self.assertIsNone(tainted_curve["recommended_pct"])
         self.assertEqual(tainted_curve["noisy_steps"], [85])
 
+    def test_radios_video_decode_firmware_and_bios_collector(self):
+        doctor = load("doctor")
+        pi = load("platform_inventory")
+
+        # 1. Bluetooth discovering, disconnected Wi-Fi, missing VA-API driver, mpv without hwdec, firmware updates, quickshare orphan
+        snap = {
+            "hardware": {"vendor": "LENOVO", "product": "X1", "cpu": "11th Gen Intel(R) Core(TM) i5-1130G7"},
+            "batteries": [{"name": "BAT0", "full_wh": 50.0}],
+            "sampling": {"states": ["Discharging"], "watts_median": 4.2, "total_full_wh": 50.0, "top_cpu": []},
+            "display": {"backlights": [{"device": "intel_backlight", "pct": 35.0}], "keyboard_backlights": []},
+            "power_policies": {"wifi_power_save": {"wlp0s20f3": "Power save: on"}, "nvme": [], "powerprofilesctl": "power-saver"},
+            "omarchy": {
+                "idle": {"screensaver": 0, "lock": 180},
+                "user_plugins": [
+                    {"id": "omarchy-watts", "enabled": True, "kinds": ["service", "bar-widget"]},
+                    {"id": "macondo.quickshare", "enabled": False, "kinds": ["service", "bar-widget"]},
+                ],
+                "watts_settings": {"idleDim": True, "idleDimTimeout": 60, "idleDimPercent": 10},
+                "running_user_services": ["omarchy-quickshare.service"],
+            },
+            "platform_inventory": {
+                "hyprland_options": {},
+                "gpu_drivers": [{"card": "card1", "driver": "i915"}],
+                "gpu_power": {"hybrid_gpu": False, "active_dgpus": []},
+                "power_services": {"stdout": ""},
+                "video_decode": {
+                    "vainfo": None,
+                    "vaapi_drivers": [],
+                    "browser_flag_files": {},
+                    "mpv": {"installed": True, "hwdec": None, "config_path": None},
+                },
+                "radio_state": {
+                    "bluetooth": {
+                        "powered": True,
+                        "discovering": True,
+                        "discoverable": False,
+                        "connected_count": 0,
+                        "usb_bt_devices": [{"device": "3-10", "vendor_product": "8087:0026", "runtime_status": "active"}],
+                    },
+                    "wifi_interfaces": [{"name": "wlp0s20f3", "operstate": "down", "connected": False, "rfkill_blocked": False}],
+                    "wifi_disconnected_powered": True,
+                },
+                "firmware_updates": {
+                    "available": True,
+                    "updates": [{"name": "System Firmware", "current_version": "0.1.70", "latest_version": "0.1.72", "urgency": "high"}],
+                },
+            },
+        }
+        rep = doctor.analyze_report(snap)
+        by_id = {f["id"]: f for f in rep["findings"]}
+        self.assertEqual(by_id["bluetooth-discovering"]["severity"], "ADVISORY")
+        self.assertIn("USB/xHCI active", by_id["bluetooth-discovering"]["title"])
+        self.assertEqual(by_id["wifi-disconnected-scanning"]["severity"], "ADVISORY")
+        self.assertEqual(by_id["vaapi-video-decode"]["severity"], "ADVISORY")
+        self.assertEqual(by_id["mpv-hwdec"]["severity"], "ADVISORY")
+        self.assertEqual(by_id["firmware-updates"]["severity"], "ADVISORY")
+        self.assertIn("0.1.70→0.1.72", by_id["firmware-updates"]["title"])
+        opt_svcs = rep["summary"]["background_drains"]["optional_services"]
+        self.assertEqual(opt_svcs[0]["unit"], "omarchy-quickshare.service")
+        self.assertIn("macondo.quickshare", opt_svcs[0]["why"])
+
+        # 2. Healthy idle BT + VA-API driver installed + mpv configured -> PASS, no advisories
+        snap["platform_inventory"]["radio_state"]["bluetooth"]["discovering"] = False
+        snap["platform_inventory"]["radio_state"]["bluetooth"]["usb_bt_devices"][0]["runtime_status"] = "suspended"
+        snap["platform_inventory"]["radio_state"]["wifi_disconnected_powered"] = False
+        snap["platform_inventory"]["video_decode"]["vaapi_drivers"] = ["iHD_drv_video.so"]
+        snap["platform_inventory"]["video_decode"]["mpv"]["hwdec"] = "vaapi"
+        snap["platform_inventory"]["firmware_updates"]["updates"] = []
+        rep_ok = doctor.analyze_report(snap)
+        ok_by_id = {f["id"]: f for f in rep_ok["findings"]}
+        self.assertEqual(ok_by_id["bluetooth-idle"]["severity"], "PASS")
+        self.assertEqual(ok_by_id["vaapi-video-decode"]["severity"], "PASS")
+        self.assertNotIn("bluetooth-discovering", ok_by_id)
+        self.assertNotIn("wifi-disconnected-scanning", ok_by_id)
+        self.assertNotIn("mpv-hwdec", ok_by_id)
+        self.assertNotIn("firmware-updates", ok_by_id)
+
+        # 3. video_decode_info detects Edge flags, VA-API drivers, and mpv hwdec from fake FS
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / ".config/mpv").mkdir(parents=True)
+            (t / ".config/microsoft-edge-stable-flags.conf").write_text("--ozone-platform=wayland\n")
+            (t / ".config/mpv/mpv.conf").write_text("# comment\nhwdec=vaapi\n")
+            dri = t / "dri"
+            dri.mkdir()
+            (dri / "iHD_drv_video.so").write_text("")
+            vd = pi.video_decode_info(home=t, dri_dirs=[dri])
+            self.assertIn("microsoft-edge-stable-flags.conf", vd["browser_flag_files"])
+            self.assertIn("iHD_drv_video.so", vd["vaapi_drivers"])
+            self.assertEqual(vd["mpv"]["hwdec"], "vaapi")
+
+            # 4. capture_bios_attributes records power/sleep fields and strictly skips passwords/keys
+            fw_root = t / "firmware-attributes" / "thinklmi" / "attributes"
+            for name, val, pos in (
+                ("SleepState", "Windows10", "Windows10;Linux"),
+                ("CPUPowerManagement", "Automatic", "Disable;Automatic"),
+                ("BIOSPasswordAtReboot", "Enable", "Disable;Enable"),
+                ("USBKeyProvisioning", "Disable", "Disable;Enable"),
+            ):
+                d = fw_root / name
+                d.mkdir(parents=True)
+                (d / "current_value").write_text(val + "\n")
+                (d / "possible_values").write_text(pos + "\n")
+            out_dir = t / "out"
+            out_dir.mkdir()
+            bios = collect.capture_bios_attributes(out_dir, root=t / "firmware-attributes")
+            self.assertIn("SleepState", bios["thinklmi"])
+            self.assertIn("CPUPowerManagement", bios["thinklmi"])
+            self.assertNotIn("BIOSPasswordAtReboot", bios["thinklmi"])
+            self.assertNotIn("USBKeyProvisioning", bios["thinklmi"])
+            self.assertTrue((out_dir / "bios_attributes.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
