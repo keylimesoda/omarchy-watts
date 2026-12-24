@@ -105,7 +105,7 @@ Built on evidence from real ThinkPad X1 Nano (Intel i915 IPS) and Panther Lake (
 Designed to stay out of the way and never become part of the battery drain itself:
 
 - **Works across laptops:** auto-discovers all system batteries once at startup (`/sys/class/power_supply/*/uevent` where `type=Battery` and `scope != Device`), ignoring wireless mice/headsets, summing dual-battery ThinkPads, and handling signed `CURRENT_NOW` drivers.
-- **Zero recurring subprocesses:** after startup discovery, polls sysfs every 250 ms via Quickshell's native `FileView`—no background shell loops, no network, no continuous animation, no disk writes.
+- **Zero recurring subprocesses:** after startup discovery, polls sysfs once per second via Quickshell's native `FileView`—no background shell loops, no network, no continuous animation, no disk writes.
 - **Smart redraws:** new sensor values paint immediately; unchanged readings advance the sparkline once per second.
 - **Readable scale:** fixed 0–20 W range under normal loads (auto-expanding in 10 W steps on heavier draw) with a subtle dotted **5 W reference line**, theme-matched foreground ink, horizontal and vertical bar support, and visible gaps across suspend or AC transitions.
 - **Click dropdown menu:** click the Watts widget in your bar to see 2-minute min/max/average watts, your live component-based **Efficiency Target** & expandable power budget breakdown, toggle **Auto-dim on battery** (dims your screen to 10% after 60 s idle on battery, pauses/restores automatically on AC, and still dims even when Stay Awake is on while respecting fullscreen media inhibitors), or launch the **Battery Optimizer** wizard in one click.

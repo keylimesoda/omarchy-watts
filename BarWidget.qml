@@ -216,8 +216,10 @@ BarWidget {
         watts = anyDischarging && anyValidWatts ? dischargingWatts : -1
 
         const now = Date.now()
-        // Read four times a second, but only redraw immediately for a new
-        // measurement; otherwise advance the history once per second.
+        // Poll once per second: the sparkline's history already advances on a
+        // one-second cadence, and laptop EC power registers refresh every 5-10
+        // s regardless (see the sensor lag tip in the README), so faster polls
+        // cost wakeups without ever surfacing a reading earlier.
         if (now - lastGraphSample < 1000 && watts === previousWatts && powerState === previousState)
             return
         lastGraphSample = now
@@ -232,7 +234,7 @@ BarWidget {
     }
 
     Timer {
-        interval: 250
+        interval: 1000
         running: true
         repeat: true
         onTriggered: root.sample()
